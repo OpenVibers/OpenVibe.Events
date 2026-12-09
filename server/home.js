@@ -271,7 +271,11 @@ function activity(stats) {
     const events = eventsSection(stats);
     if (!stats) return { statRow: '', who: '', events };
     const tiles = [
-        [stats.day, 'events in the last 24 hours'], [stats.week, 'events this week'], [stats.services.length, 'services published this week'],
+        // One count with the lead's (UI #304, 12-09: the lead said 35 OpenVibe services, this tile 36): OpenVibe's own
+        // services here, people's apps on their own tile.
+        [stats.day, 'events in the last 24 hours'], [stats.week, 'events this week'],
+        [stats.services.filter((r) => r.ns !== 'app').length, 'OpenVibe services published this week'],
+        [stats.services.filter((r) => r.ns === 'app').length, 'apps published this week'],
         [stats.types, 'event types this week'], [stats.subscriptions, `active subscriptions${stats.consumers ? ` from ${fmt(stats.consumers)} consumers` : ''}`],
         [stats.delivered, 'deliveries made in the last 30 days'],
     ].filter(([n]) => n > 0);
