@@ -123,7 +123,8 @@ t('SSRF: only http(s) endpoints on 127.0.0.1 or *.openvibe.* are accepted', asyn
         assert.strictEqual(r.status, 422, endpoint);
         assert.strictEqual(r.body.code, 'events.endpoint_not_allowed', endpoint);
     }
-    for (const endpoint of ['http://127.0.0.1:3000/internal/events', 'https://openvibe.live/internal/events', 'https://live.openvibe.network/hook']) {
+    // A public host's /internal/ answers 404 everywhere (nginx), so it is refused too: test/endpoint-internal-path.test.js.
+    for (const endpoint of ['http://127.0.0.1:3000/internal/events', 'https://openvibe.live/hooks/events', 'https://live.openvibe.network/hook']) {
         const r = await subscribe(serviceToken('ssrfok', ['events.subscription.manage']), { topic_pattern: 'nothing.matches.this', endpoint });
         assert.strictEqual(r.status, 201, endpoint);
     }
