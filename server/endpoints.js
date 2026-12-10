@@ -8,6 +8,12 @@
  *   exact.host     that hostname only
  *
  * IP literals other than an exact allowed entry never pass, whatever the pattern.
+ *
+ * A path under /internal/ passes only on a loopback host (127.0.0.1, ::1, localhost). Every public site's nginx
+ * answers /internal/ with 404 (`location ~* ^/internal(/|$) { return 404; }`), so such a subscription can never be
+ * delivered (12-10: Bench's and Cam's account-export subscriptions pointed at https://bench.openvibe.services/internal/events
+ * and https://openvibe.cam/internal/events from October on; every delivery was a 404 and their parts were missing from
+ * every account export). Refused where the subscription is made and again at delivery time, with the fix in the reason.
  */
 const net = require('net');
 
@@ -32,6 +38,9 @@ function checkEndpoint(endpoint, allowed) {
     let host = url.hostname.toLowerCase();
     if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
     if (host.endsWith('.')) return { ok: false, reason: 'trailing-dot hostnames are not allowed' };
+    if (isInternalPath(url.pathname) && !isLoopback(host)) {
+        return { ok: false, reason: `${url.pathname} is under /internal/, which every public site answers with 404: subscribe this service's loopback address instead (http://127.0.0.1:<its port>${url.pathname})` };
+    }
     const isIp = net.isIP(host) !== 0;
     for (const pattern of allowed) {
         const p = String(pattern).toLowerCase();
@@ -45,4 +54,15 @@ function checkEndpoint(endpoint, allowed) {
     return { ok: false, reason: `host ${host} is not on the endpoint allow-list` };
 }
 
-module.exports = { checkEndpoint, hostPatternToRegex };
+/** The path as nginx matches it: percent-decoded, repeated slashes merged, any case. */
+function isInternalPath(pathname) {
+    let p = String(pathname || '');
+    try { p = decodeURIComponent(p); } catch { /* a broken escape: match the raw path */ }
+    return /^\/internal(\/|$)/i.test(p.replace(/\/{2,}/g, '/'));
+}
+
+function isLoopback(host) {
+    return host === 'localhost' || host === '::1' || (net.isIPv4(host) && host.startsWith('127.'));
+}
+
+module.exports = { checkEndpoint, hostPatternToRegex, isInternalPath };
