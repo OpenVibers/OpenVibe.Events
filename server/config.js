@@ -6,6 +6,8 @@
  * load(env) is pure so tests can build a config without touching process.env.
  */
 
+const contracts = require('openvibe-contracts');
+
 const int = (v, d) => {
     const n = parseInt(v, 10);
     return Number.isFinite(n) ? n : d;
@@ -19,6 +21,30 @@ const list = (v, d) => (v == null || v === '' ? d : String(v).split(',').map(s =
  * svc:media-hub publishes mediahub.*.
  */
 const namespaceOf = (source) => String(source).replace(/-/g, '');
+/** Event types each producer's openvibe-contracts manifest declares outside its own namespace (media -> views.milestone). */
+function declaredForeignTypes() {
+    const out = new Map();
+    let manifests = [];
+    try { manifests = contracts.services.manifests || []; } catch { /* no manifest */ }
+    for (const m of manifests) {
+        const id = m && (m.id || m.service);
+        if (!id) continue;
+        const own = namespaceOf(id);
+        const set = new Set();
+        for (const t of m.eventsProduced || []) {
+            const type = String(t);
+            if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(type)) continue;
+            if (type.split('.')[0] === own) continue;
+            set.add(type);
+        }
+        if (set.size) out.set(id, set);
+    }
+    return out;
+}
+const DECLARED_FOREIGN_TYPES = declaredForeignTypes();
+const declaredFor = (source) => DECLARED_FOREIGN_TYPES.get(source) || new Set();
+// The producer's own namespace is a prefix; a declared foreign type is allowed as that exact type, never its namespace.
+const prefixesFor = (source) => [...new Set([`${namespaceOf(source)}.`, ...declaredFor(source)])];
 const DEFAULT_SOURCES = ['live', 'media', 'network', 'community', 'chat', 'openre', 'billing', 'tips',
     'vip', 'ai', 'games', 'tools', 'codes', 'host', 'sources', 'search',
     // Publication products (Waves 16-19): each publishes <product>.<type>.<action> via openvibe-publishing.
@@ -88,7 +114,7 @@ const DEFAULT_SHARED_PREFIXES = ['provider.', 'share.', 'agent.', 'agents.'];
 
 
 function sourcePrefixes(env) {
-    let map = Object.fromEntries(DEFAULT_SOURCES.map(s => [s, [`${namespaceOf(s)}.`]]));
+    let map = Object.fromEntries(DEFAULT_SOURCES.map(s => [s, prefixesFor(s)]));
     if (env.EVENTS_SOURCE_PREFIXES) {
         // JSON { "<source>": ["<source>.x.", ...] } replaces the default map.
         map = JSON.parse(env.EVENTS_SOURCE_PREFIXES);
@@ -98,9 +124,12 @@ function sourcePrefixes(env) {
         // app.* event types and app-<ulid> sources belong to developer apps (events.app.publish) only.
         if (source === 'app' || source.startsWith('app-')) throw new Error(`EVENTS_SOURCE_PREFIXES: "${source}" is reserved for developer apps`);
         if (!Array.isArray(prefixes) || !prefixes.length) throw new Error(`EVENTS_SOURCE_PREFIXES: ${source} needs at least one prefix`);
+        const own = namespaceOf(source);
+        const foreign = [...declaredFor(source)];
         for (const p of prefixes) {
-            if (typeof p !== 'string' || p.split('.')[0] !== namespaceOf(source)) {
-                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${namespaceOf(source)}."`);
+            const ok = typeof p === 'string' && (p.split('.')[0] === own || foreign.some((t) => p === t || p.startsWith(`${t}.`)));
+            if (!ok) {
+                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${own}." (or be an event type its Contracts manifest declares)`);
             }
         }
     }
