@@ -6,6 +6,8 @@
  * load(env) is pure so tests can build a config without touching process.env.
  */
 
+const contracts = require('openvibe-contracts');
+
 const int = (v, d) => {
     const n = parseInt(v, 10);
     return Number.isFinite(n) ? n : d;
@@ -19,6 +21,26 @@ const list = (v, d) => (v == null || v === '' ? d : String(v).split(',').map(s =
  * svc:media-hub publishes mediahub.*.
  */
 const namespaceOf = (source) => String(source).replace(/-/g, '');
+/** Namespaces each producer's openvibe-contracts manifest declares (media -> media.* and views.milestone -> views.*). */
+function declaredPrefixes() {
+    const out = new Map();
+    let manifests = [];
+    try { manifests = contracts.services.manifests || []; } catch { /* no manifest */ }
+    for (const m of manifests) {
+        const id = m && (m.id || m.service);
+        if (!id) continue;
+        const set = new Set();
+        for (const t of m.eventsProduced || []) {
+            const seg = String(t).split('.')[0];
+            if (/^[a-z][a-z0-9_]*$/.test(seg)) set.add(`${seg}.`);
+        }
+        if (set.size) out.set(id, set);
+    }
+    return out;
+}
+const DECLARED_PREFIXES = declaredPrefixes();
+const declaredFor = (source) => DECLARED_PREFIXES.get(source) || new Set();
+const prefixesFor = (source) => [...new Set([`${namespaceOf(source)}.`, ...declaredFor(source)])];
 const DEFAULT_SOURCES = ['live', 'media', 'network', 'community', 'chat', 'openre', 'billing', 'tips',
     'vip', 'ai', 'games', 'tools', 'codes', 'host', 'sources', 'search',
     // Publication products (Waves 16-19): each publishes <product>.<type>.<action> via openvibe-publishing.
@@ -88,7 +110,7 @@ const DEFAULT_SHARED_PREFIXES = ['provider.', 'share.', 'agent.', 'agents.'];
 
 
 function sourcePrefixes(env) {
-    let map = Object.fromEntries(DEFAULT_SOURCES.map(s => [s, [`${namespaceOf(s)}.`]]));
+    let map = Object.fromEntries(DEFAULT_SOURCES.map(s => [s, prefixesFor(s)]));
     if (env.EVENTS_SOURCE_PREFIXES) {
         // JSON { "<source>": ["<source>.x.", ...] } replaces the default map.
         map = JSON.parse(env.EVENTS_SOURCE_PREFIXES);
@@ -98,9 +120,10 @@ function sourcePrefixes(env) {
         // app.* event types and app-<ulid> sources belong to developer apps (events.app.publish) only.
         if (source === 'app' || source.startsWith('app-')) throw new Error(`EVENTS_SOURCE_PREFIXES: "${source}" is reserved for developer apps`);
         if (!Array.isArray(prefixes) || !prefixes.length) throw new Error(`EVENTS_SOURCE_PREFIXES: ${source} needs at least one prefix`);
+        const allowed = new Set([namespaceOf(source), ...[...declaredFor(source)].map((p) => p.slice(0, -1))]);
         for (const p of prefixes) {
-            if (typeof p !== 'string' || p.split('.')[0] !== namespaceOf(source)) {
-                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${namespaceOf(source)}."`);
+            if (typeof p !== 'string' || !allowed.has(p.split('.')[0])) {
+                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${namespaceOf(source)}." (or a namespace its Contracts manifest declares)`);
             }
         }
     }
