@@ -441,8 +441,8 @@ const HOME_STYLE = () => '<style>body{margin:0}/* The hero\'s aura is drawn 54px
     // The hero's picture (busScene): publishers and their bars, the flow, the bus, the subscriptions.
     + '.ev-scene{width:min(100%,400px);margin:0 auto;display:grid;gap:10px}'
     + '.ev-scene-pubs{list-style:none;margin:0;padding:12px 14px;display:grid;gap:8px;border:1px solid var(--border,#1f2d47);border-radius:16px;background:var(--bg-secondary,#101828)}'
-    + '.ev-scene-pubs li{display:grid;grid-template-columns:minmax(0,5.5em) minmax(0,1fr) auto;align-items:center;gap:10px;font-size:.9rem;color:var(--text-secondary,#96a7c2)}'
-    + '.ev-scene-pubs span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-primary,#e6edf7);font-weight:650}'
+    + '.ev-scene-pubs li{display:grid;grid-template-columns:minmax(0,6.75em) minmax(0,1fr) auto;align-items:center;gap:10px;font-size:.9rem;color:var(--text-secondary,#96a7c2)}'
+    + '.ev-scene-pubs span{overflow-wrap:anywhere;white-space:normal;color:var(--text-primary,#e6edf7);font-weight:650}'
     + '.ev-scene-pubs i{height:8px;width:var(--w);border-radius:999px;background:linear-gradient(90deg,var(--accent,#3b82f6),var(--accent-light,#60a5fa));transform-origin:left center;animation:evSceneBar .9s var(--ov-ease-out,ease-out) .3s both}'
     + '.ev-scene-pubs b{font-variant-numeric:tabular-nums;color:var(--text-primary,#e6edf7)}'
     + '.ev-scene-more{margin:-4px 0 0;text-align:center;color:var(--text-muted,#7386a3);font-size:.8rem}'
