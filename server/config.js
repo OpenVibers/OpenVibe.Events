@@ -21,25 +21,29 @@ const list = (v, d) => (v == null || v === '' ? d : String(v).split(',').map(s =
  * svc:media-hub publishes mediahub.*.
  */
 const namespaceOf = (source) => String(source).replace(/-/g, '');
-/** Namespaces each producer's openvibe-contracts manifest declares (media -> media.* and views.milestone -> views.*). */
-function declaredPrefixes() {
+/** Event types each producer's openvibe-contracts manifest declares outside its own namespace (media -> views.milestone). */
+function declaredForeignTypes() {
     const out = new Map();
     let manifests = [];
     try { manifests = contracts.services.manifests || []; } catch { /* no manifest */ }
     for (const m of manifests) {
         const id = m && (m.id || m.service);
         if (!id) continue;
+        const own = namespaceOf(id);
         const set = new Set();
         for (const t of m.eventsProduced || []) {
-            const seg = String(t).split('.')[0];
-            if (/^[a-z][a-z0-9_]*$/.test(seg)) set.add(`${seg}.`);
+            const type = String(t);
+            if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(type)) continue;
+            if (type.split('.')[0] === own) continue;
+            set.add(type);
         }
         if (set.size) out.set(id, set);
     }
     return out;
 }
-const DECLARED_PREFIXES = declaredPrefixes();
-const declaredFor = (source) => DECLARED_PREFIXES.get(source) || new Set();
+const DECLARED_FOREIGN_TYPES = declaredForeignTypes();
+const declaredFor = (source) => DECLARED_FOREIGN_TYPES.get(source) || new Set();
+// The producer's own namespace is a prefix; a declared foreign type is allowed as that exact type, never its namespace.
 const prefixesFor = (source) => [...new Set([`${namespaceOf(source)}.`, ...declaredFor(source)])];
 const DEFAULT_SOURCES = ['live', 'media', 'network', 'community', 'chat', 'openre', 'billing', 'tips',
     'vip', 'ai', 'games', 'tools', 'codes', 'host', 'sources', 'search',
@@ -120,10 +124,12 @@ function sourcePrefixes(env) {
         // app.* event types and app-<ulid> sources belong to developer apps (events.app.publish) only.
         if (source === 'app' || source.startsWith('app-')) throw new Error(`EVENTS_SOURCE_PREFIXES: "${source}" is reserved for developer apps`);
         if (!Array.isArray(prefixes) || !prefixes.length) throw new Error(`EVENTS_SOURCE_PREFIXES: ${source} needs at least one prefix`);
-        const allowed = new Set([namespaceOf(source), ...[...declaredFor(source)].map((p) => p.slice(0, -1))]);
+        const own = namespaceOf(source);
+        const foreign = [...declaredFor(source)];
         for (const p of prefixes) {
-            if (typeof p !== 'string' || !allowed.has(p.split('.')[0])) {
-                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${namespaceOf(source)}." (or a namespace its Contracts manifest declares)`);
+            const ok = typeof p === 'string' && (p.split('.')[0] === own || foreign.some((t) => p === t || p.startsWith(`${t}.`)));
+            if (!ok) {
+                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${own}." (or be an event type its Contracts manifest declares)`);
             }
         }
     }

@@ -22,5 +22,5 @@ const outside = manifests.flatMap((m) => {
     return (m.eventsProduced || []).filter((t) => id !== 'events' && !allowed.some((p) => String(t).startsWith(p)) && !shared.includes(String(t).split('.')[0])).map((t) => `${id}: ${t}`);
 });
 assert.deepStrictEqual(outside, [], 'every produced event type is covered by its producer\'s sources-table prefixes');
-assert.ok(table.media.includes('views.'), 'media may publish the views.milestone its manifest declares');
+assert.ok(table.media.includes('views.milestone') && !table.media.includes('views.'), 'media may publish its declared views.milestone, not the whole views namespace');
 console.log(`sources cover producers: ${producers.length} producers, all allowed`);
