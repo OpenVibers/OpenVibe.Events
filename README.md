@@ -105,6 +105,22 @@ A producer takes back what it published (a deleted chat message) with a directiv
 - Redaction applies to what is stored when the directive arrives; it does not block later events about the same subject.
 - Events stored before a producer published deletions: the one-time `scripts/redact-backfill.js` (chat only) ran on 2026-09-24 and was retired with the move to PostgreSQL (it is in git history).
 
+### Network username snapshots
+
+`network.username.changed@1` and legacy `network.user.updated` must be internal and from Network.
+A subject-visible stream is not a private audit log: browser replay would link old and new handles.
+For the new event, publish a current snapshot only: `{subject_id, identity_version, username,
+display_name, kind}`. The envelope subject must be `{type: 'user', id: subject_id,
+revision: identity_version}`. The registered user's display spelling must differ from the canonical
+lowercase username by ASCII case only. Do not send prior handles, reservations or profile history.
+
+Validation runs before any part of a batch is stored. During the service-by-service rollout a
+local validator enforces v1 until the pinned Contracts release contains this schema. Update the
+pin through the ordinary release process, then remove that fallback. Subscribers must verify the
+v2 signature, deduplicate event IDs, and reject older versions per immutable subject. Missing a
+version is safe for the current label because each event is a snapshot. Reconcile by subject,
+not by a cached alias or account name. Do not order username snapshots by profile revision.
+
 ## Subscriptions and delivery
 
 ```http
