@@ -7,9 +7,9 @@
   "runtime": "node 22, express, PostgreSQL 18 (openvibe-sdk/db, async) + Valkey 9",
   "port": 4300,
   "domain": "openvibe.events",
-  "contracts": "openvibe-contracts v0.467.0",
+  "contracts": "openvibe-contracts v0.469.0",
   "sdk": "openvibe-sdk v0.216.0",
-  "shared": "openvibe-shared v4.461.0",
+  "shared": "openvibe-shared v4.462.0",
   "capabilities": [
     "events.event.publish",
     "events.subscription.manage",
