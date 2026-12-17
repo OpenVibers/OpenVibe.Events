@@ -69,6 +69,12 @@ async function extraExport(db, subject) {
             content: archived.slice(0, ROW_LIMIT).map((r) => Object.fromEntries(ENVELOPE.map((c) => [c, r[c] === undefined ? null : r[c]]))),
         });
     }
+    // Agent-bridge tasks this person claimed: ids and outcomes only, never payloads or result bodies
+    // (the publisher's record, as with event payloads above).
+    const tasks = await db.many(
+        `SELECT id, kind, status, revision, outcome, created_at, completed_at FROM agent_tasks
+         WHERE claimed_by = $1 ORDER BY created_at LIMIT ${ROW_LIMIT}`, [subject]);
+    if (tasks.length) files.push({ name: 'agent-tasks.json', content: tasks });
     return files;
 }
 
@@ -93,6 +99,20 @@ async function extraErase(t, subjects, counts) {
                 [archive.pack({ ...r, ...cols }), cols.redacted_at, r.id]);
         }
         counts.add(counts.erased, 'events_replay', archived.length);
+        // The agent bridge's own rows naming this person as a worker: batches and idempotency records go;
+        // tasks release any live claim and lose the linkage (a submitted outcome stands, unlinked).
+        const batches = await t.many('SELECT batch_id FROM agent_batches WHERE worker = $1', [subject]);
+        if (batches.length) await t.exec('DELETE FROM agent_batches WHERE worker = $1', [subject]);
+        counts.add(counts.erased, 'agent_batches', batches.length);
+        const requests = await t.many('SELECT request_id FROM agent_requests WHERE worker = $1', [subject]);
+        if (requests.length) await t.exec('DELETE FROM agent_requests WHERE worker = $1', [subject]);
+        counts.add(counts.erased, 'agent_requests', requests.length);
+        const mine = await t.many('SELECT id FROM agent_tasks WHERE claimed_by = $1', [subject]);
+        if (mine.length) {
+            await t.exec(`UPDATE agent_tasks SET claimed_by = NULL, claim_token_hash = NULL, lease_expires_at = NULL,
+                status = CASE WHEN status = 'claimed' THEN 'queued' ELSE status END, updated_at = $2 WHERE claimed_by = $1`, [subject, now]);
+        }
+        counts.add(counts.erased, 'agent_tasks', mine.length);
     }
 }
 
