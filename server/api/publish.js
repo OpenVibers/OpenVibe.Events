@@ -28,10 +28,28 @@
  * code, status and trace id (and the event id, when one event was refused).
  */
 const express = require('express');
-const { validate, http } = require('openvibe-contracts');
+const { validate, http, catalog } = require('openvibe-contracts');
 const { StoreError } = require('../store');
 const { CAPS } = require('../auth');
 const { parseDirective } = require('../redaction');
+
+// A public/subject stream would permanently link identities through replay. These snapshots
+// are for first-party services only; even the user receives their current state from Network.
+const USERNAME_CHANGE = 'network.username.changed';
+const hasUsernameSchema = catalog.some(c => c.id === USERNAME_CHANGE && c.version.startsWith('1.'));
+function validUsernameEvent(env) {
+    const { subject, payload: p } = env;
+    if (env.version !== 1 || subject.type !== 'user' || subject.id !== p.subject_id ||
+        subject.revision !== p.identity_version) return false;
+    if (hasUsernameSchema) return validate('network.username.changed@1', p).valid;
+    // Rolling upgrade: while this service is still pinned to the pre-username catalog the
+    // relay must not lose a batch or silently skip validation. Remove after the pin round.
+    return Object.keys(p).length === 5 && /^usr_[0-9A-HJKMNP-TV-Z]{26}$/.test(p.subject_id) &&
+        Number.isSafeInteger(p.identity_version) && p.identity_version > 0 &&
+        typeof p.display_name === 'string' && /^[A-Za-z0-9_]{3,24}$/.test(p.display_name) &&
+        p.display_name.toLowerCase() === p.username &&
+        ['rename', 'capitalization', 'recovery', 'protection', 'reservation_expired'].includes(p.kind);
+}
 
 function normalize(input, ctx) {
     const env = { ...input };
@@ -84,6 +102,14 @@ function publishRouter({ config, store, auth, worker, realtime, limits, fabric =
         const allowed = [...prefixes, ...(config.sharedPrefixes || [])];
         if (!allowed.some(p => env.event_type.startsWith(p))) {
             return { status: 403, code: 'events.type_not_allowed', detail: `${env.source} may publish ${allowed.map(p => `${p}*`).join(', ')} only, not ${env.event_type}` };
+        }
+        if (env.event_type === USERNAME_CHANGE || env.event_type === 'network.user.updated') {
+            if (principal.service !== 'network' || env.visibility !== 'internal') {
+                return { status: 403, code: 'events.identity_visibility', detail: 'Network user snapshots are internal only' };
+            }
+            if (env.event_type === USERNAME_CHANGE && !validUsernameEvent(env)) {
+                return { status: 422, code: 'events.invalid_envelope', detail: 'invalid Network username snapshot' };
+            }
         }
         return { env };
     }
