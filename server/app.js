@@ -174,11 +174,12 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
 
     // The home's live sections: counts and names from this service's own tables, kept five minutes (server/home-stats.js).
     const homeStats = createHomeStats({ store, now: () => (clock ? clock.now() : Date.now()), log });
-    // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the two
-    // public pages. Entered only for the manifest exactly (the rest of /.well-known/ belongs to the app) and a
-    // twin request — a `.md` path, ?format=markdown or an explicit text/markdown preference — because the layer
-    // renders pages signed out and /updates already answers browsers itself. It sits in front of the home route so
-    // /index.md is not read as a missing page, and the pages name their own twins in the head (server/home.js).
+    // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json and mcp.json, and the Markdown twins
+    // of the two public pages. Entered only for the manifest/MCP paths exactly (the rest of /.well-known/ belongs
+    // to the app) and a twin request — a `.md` path, ?format=markdown or an explicit text/markdown preference —
+    // because the layer renders pages signed out and /updates already answers browsers itself. It sits in front
+    // of the home route so /index.md is not read as a missing page, and the pages name their own twins in the
+    // head (server/home.js).
     {
         const agentRouter = express.Router();
         require('openvibe-shared/agent-layer').mount(agentRouter, {
@@ -186,8 +187,9 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
             render: require('./agent-pages').createAgentPages({ config, homeStats }).renderPublicPage,
         });
         app.use((req, res, next) => {
-            if (req.path === '/.well-known/agent.json') return agentRouter(req, res, next);
             const p = String(req.path || '');
+            const agentPath = p === '/.well-known/agent.json' || p === '/.well-known/mcp.json' || p === '/.well-known/mcp';
+            if (agentPath) return agentRouter(req, res, next);
             if (p.endsWith('.md') || (req.query && req.query.format === 'markdown')
                 || req.accepts(['html', 'text/markdown']) === 'text/markdown') return agentRouter(req, res, next);
             return next();

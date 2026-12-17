@@ -64,6 +64,16 @@ function catalog({ siteUrl, apiUrl }) {
 function createDiscoveryRoutes({ config, releaseLastmod }) {
     const router = express.Router();
     const abs = (p) => seo.absolute(p, config.siteUrl);
+    const commandLine = () => `## Command line
+
+Public API document, release, limits and Markdown with curl and jq:
+
+\`\`\`sh
+curl -fsS "${abs('/openapi.json')}" | jq '.paths | keys | length'
+curl -fsS "${abs('/release.json')}" | jq '{service, release}'
+curl -fsS "${abs('/limits.json')}" | jq '.limits | map(.id)'
+curl -fsS -H "Accept: text/markdown" "${abs('/')}" | head -20
+\`\`\``;
 
     router.get('/robots.txt', (_req, res) => res.type('text/plain').set('Cache-Control', cache.htmlHeaders())
         .send(seo.robotsTxt({ sitemaps: [abs('/sitemap.xml')], disallow: ['/api/', '/realtime/'] })
@@ -74,16 +84,29 @@ function createDiscoveryRoutes({ config, releaseLastmod }) {
 
     const pages = catalog({ siteUrl: config.siteUrl, apiUrl: config.baseUrl });
 
-    router.get('/llms.txt', (_req, res) => res.type('text/plain').set('Cache-Control', cache.htmlHeaders())
-        .send(seo.llmsTxt({
+    router.get('/llms.txt', (_req, res) => {
+        const llms = seo.llmsTxt({
             name: 'OpenVibe.Events',
             summary: DESCRIPTION,
             details: details({ siteUrl: config.siteUrl, apiUrl: config.baseUrl }),
             markdown: true,
             base: config.siteUrl,
-            sections: pages.filter((s) => s.title === 'Start here').map((s) => ({ title: s.title, links: s.links.map((l) => ({ title: l.title, url: l.url, ...(l.note ? { note: l.note } : {}) })) })),
+            sections: [
+                ...pages.filter((s) => s.title === 'Start here').map((s) => ({ title: s.title, links: s.links.map((l) => ({ title: l.title, url: l.url, ...(l.note ? { note: l.note } : {}) })) })),
+                { title: 'API and agents', links: [
+                    { title: 'OpenAPI 3.1 document', url: abs('/openapi.json'), note: 'the public Events API' },
+                    { title: 'Agent descriptor', url: abs('/.well-known/agent.json'), note: 'API, OpenAPI, MCP and policy' },
+                    { title: 'MCP servers', url: abs('/.well-known/mcp.json'), note: "Events' MCP server at /mcp/agents and the OpenVibe network MCP server" },
+                    { title: 'The OpenVibe network for agents', url: 'https://openvibe.network/agents', note: 'every site and tool, MCP tools and CLI recipes' },
+                ] },
+            ],
             optional: pages.filter((s) => s.title === 'Machine-readable').flatMap((s) => s.links.map((l) => ({ title: l.title, url: l.url, ...(l.note ? { note: l.note } : {}) }))),
-        })));
+        });
+        const body = llms.includes('\n## Optional\n')
+            ? llms.replace('\n## Optional\n', `\n${commandLine()}\n\n## Optional\n`)
+            : `${llms}\n${commandLine()}`;
+        res.type('text/plain').set('Cache-Control', cache.htmlHeaders()).send(body);
+    });
 
     // /llms-full.txt: the same pages as /llms.txt, each with its full plain text (openvibe-shared/seo.llmsFull).
     router.get('/llms-full.txt', (_req, res) => res.type('text/plain').set('Cache-Control', cache.htmlHeaders())
@@ -92,7 +115,11 @@ function createDiscoveryRoutes({ config, releaseLastmod }) {
             summary: DESCRIPTION,
             base: config.siteUrl,
             maxBytes: FULL_MAX_BYTES,
-            sections: pages.map((s) => ({ title: s.title, pages: s.links.map((l) => ({ title: l.title, url: l.url, text: l.text })) })),
+            sections: [
+                // Recipes first so the 512 KiB truncation drops pages, never the command line.
+                { title: 'Command line', pages: [{ title: 'curl and jq recipes', url: abs('/llms.txt'), text: commandLine().replace(/^## Command line\n\n/, '') }] },
+                ...pages.map((s) => ({ title: s.title, pages: s.links.map((l) => ({ title: l.title, url: l.url, text: l.text })) })),
+            ],
         })));
 
     return router;
