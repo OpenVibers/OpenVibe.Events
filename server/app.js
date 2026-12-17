@@ -88,6 +88,18 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
         app.post('/api/v1/in/github', ingress.raw, ingress.handler);
     }
 
+    // The agent task bridge (server/agents-bridge.js, agent plan section 19): MCP worker tools at
+    // /mcp/agents (its own JSON parser; stateless POSTs, so a pull needs no session) and the
+    // orchestrator's enqueue side under /internal/agent-tasks. Mounted before the /api parser.
+    {
+        const { createAgentsBridge } = require('./agents-bridge');
+        const agentsBridge = createAgentsBridge({ config, store, auth, clock, log });
+        app.get('/.well-known/oauth-protected-resource', agentsBridge.resourceMetadata);
+        app.get('/.well-known/oauth-protected-resource/mcp/agents', agentsBridge.resourceMetadata);
+        app.use('/mcp/agents', agentsBridge.mcpRouter);
+        app.use('/internal/agent-tasks', agentsBridge.enqueueRouter);
+    }
+
     app.use('/api', express.json({ limit: '2mb', type: ['application/json', 'application/*+json'] }));
 
     app.get('/api/health', (_req, res) => {

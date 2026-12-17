@@ -252,6 +252,11 @@ function load(env = process.env) {
         },
         // /api/ready reports `dlq` degraded (still ready) once more dead deliveries than this wait for replay.
         dlqDegradedAt: int(env.EVENTS_DLQ_DEGRADED_AT, 100),
+        // The agent task bridge (server/agents-bridge.js): how long a claim's lease runs before
+        // report_progress must renew it. The 6-active-leases cap is the plan's, fixed in the bridge.
+        agents: {
+            leaseMs: int(env.EVENTS_AGENT_LEASE_MS, 600000),
+        },
         maxSubscriptionsPerConsumer: int(env.EVENTS_MAX_SUBSCRIPTIONS, 100),
         // Hostname patterns a first-party subscription endpoint may point at (SSRF guard). App
         // subscriptions (events.app.subscribe) use server/egress.js instead: public https only.

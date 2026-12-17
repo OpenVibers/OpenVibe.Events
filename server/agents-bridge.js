@@ -1,0 +1,489 @@
+'use strict';
+/**
+ * The agent task bridge (agent plan section 19, 12-17): an MCP server at POST /mcp/agents
+ * (Streamable HTTP, stateless — no server-initiated stream) where a worker pulls claimed work,
+ * designed so the owner's ChatGPT dot can pull tasks itself instead of being typed into a chat.
+ *
+ * Tools (the whole surface):
+ *
+ *   claim_tasks { batch_id?, limit?, request_id? }   at most 6 active leases per worker; answers
+ *                                                    ids and kinds only, never a payload (a notice).
+ *   get_task { claim_token }                         the payload, only to the live claim's worker.
+ *   report_progress { claim_token, request_id? }     renews the lease.
+ *   submit_result { claim_token, revision, outcome, body, evidence, request_id? }
+ *                                                    terminal (completed|unverified|blocked), exact
+ *                                                    revision only; publishes agents.task.completed@1.
+ *
+ * Rules: a lease that expires requeues its task at the next claim; a claim belongs to one worker
+ * (another worker presenting the token is refused); claims are idempotent by batch_id (a replay
+ * rotates the batch's tokens and returns the same tasks still leased — the old tokens die);
+ * submit/progress are idempotent by request_id (per worker, the stored answer replays and nothing
+ * is published twice); enqueues are idempotent on their request_id. Claim tokens are stored hashed.
+ *
+ * Auth, two modes for the worker tools:
+ *   - a first-party service token holding events.agents.work (the tests' and internal pullers' mode;
+ *     developer-app tokens are never a worker);
+ *   - the dot's scoped OAuth token: Network's public-client kind (private issuer, scope claim),
+ *     accepted only for client_id 'dot' with the agents.tasks scope (Network PR, M15).
+ * The enqueue side (/internal/agent-tasks) is service tokens with events.agents.enqueue only.
+ *
+ * Doorbell: none yet. The dot has no MCP subscription to ring, so it pulls on its schedule (the
+ * plan's other branch); enqueueing logs one line so the pull's cause is visible in Events' log.
+ */
+const crypto = require('crypto');
+const express = require('express');
+const { ids, validate, capabilities, http } = require('openvibe-contracts');
+const { CAPS, allows } = require('./auth');
+
+const MAX_LEASES = 6;
+const MAX_BODY_BYTES = 64 * 1024;
+const KIND_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
+const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
+const OUTCOMES = ['completed', 'unverified', 'blocked'];
+const PROTOCOL_VERSION = '2024-11-05';
+
+class ToolError extends Error {
+    constructor(code, message) {
+        super(message);
+        this.code = code;
+    }
+}
+
+const hashToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+const newClaimToken = () => crypto.randomBytes(32).toString('hex');
+const iso = (ms) => new Date(ms).toISOString();
+
+const TOOLS = [
+    {
+        name: 'claim_tasks',
+        description: 'Claim up to 6 queued tasks (at most 6 active leases per worker). Returns task ids, kinds, revisions, claim tokens and lease deadlines only — never payloads; call get_task for a body. Replaying a batch_id returns the same still-leased tasks with rotated tokens.',
+        inputSchema: {
+            type: 'object', additionalProperties: false,
+            properties: {
+                batch_id: { type: 'string', minLength: 1, maxLength: 128 },
+                limit: { type: 'integer', minimum: 1, maximum: 6 },
+                request_id: { type: 'string', minLength: 1, maxLength: 128 },
+            },
+        },
+    },
+    {
+        name: 'get_task',
+        description: 'Read the claimed task body. Only the worker holding the live claim, and only while its lease runs.',
+        inputSchema: {
+            type: 'object', additionalProperties: false, required: ['claim_token'],
+            properties: { claim_token: { type: 'string', minLength: 1, maxLength: 256 } },
+        },
+    },
+    {
+        name: 'report_progress',
+        description: 'Renew the claim lease. Optional request_id makes the call idempotent.',
+        inputSchema: {
+            type: 'object', additionalProperties: false, required: ['claim_token'],
+            properties: {
+                claim_token: { type: 'string', minLength: 1, maxLength: 256 },
+                request_id: { type: 'string', minLength: 1, maxLength: 128 },
+            },
+        },
+    },
+    {
+        name: 'submit_result',
+        description: 'Submit the terminal result for a claimed task: exact revision, outcome completed|unverified|blocked, a body, and evidence {model, effort, run_ref} from the run. Optional request_id makes the call idempotent.',
+        inputSchema: {
+            type: 'object', additionalProperties: false, required: ['claim_token', 'revision', 'outcome', 'body', 'evidence'],
+            properties: {
+                claim_token: { type: 'string', minLength: 1, maxLength: 256 },
+                revision: { type: 'integer', minimum: 1 },
+                outcome: { enum: OUTCOMES },
+                body: { type: 'string', maxLength: MAX_BODY_BYTES },
+                evidence: {
+                    type: 'object', additionalProperties: false, required: ['model', 'effort', 'run_ref'],
+                    properties: {
+                        model: { type: 'string', minLength: 1, maxLength: 200 },
+                        effort: { type: 'string', minLength: 1, maxLength: 200 },
+                        run_ref: { type: 'string', minLength: 1, maxLength: 200 },
+                    },
+                },
+                request_id: { type: 'string', minLength: 1, maxLength: 128 },
+            },
+        },
+    },
+];
+
+function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now() }, log = console }) {
+    const db = store.db;
+    const leaseMs = (config.agents && config.agents.leaseMs) || 600000;
+    const now = () => clock.now();
+    const resource = `${String(config.baseUrl || 'https://openvibe.events').replace(/\/$/, '')}/mcp/agents`;
+
+    const q = {
+        expire: db.prepare(`UPDATE agent_tasks SET status = 'queued', claimed_by = NULL, claim_token_hash = NULL,
+            lease_expires_at = NULL, updated_at = ? WHERE status = 'claimed' AND lease_expires_at <= ?`),
+        activeCount: db.prepare(`SELECT COUNT(*)::int AS n FROM agent_tasks WHERE status = 'claimed' AND claimed_by = ?`),
+        queued: db.prepare(`SELECT * FROM agent_tasks WHERE status = 'queued' ORDER BY created_at, id LIMIT ? FOR UPDATE SKIP LOCKED`),
+        byToken: db.prepare(`SELECT * FROM agent_tasks WHERE claim_token_hash = ? FOR UPDATE`),
+        byId: db.prepare(`SELECT * FROM agent_tasks WHERE id = ?`),
+        byIdForUpdate: db.prepare(`SELECT * FROM agent_tasks WHERE id = ? FOR UPDATE`),
+        claim: db.prepare(`UPDATE agent_tasks SET status = 'claimed', claimed_by = ?, claim_token_hash = ?,
+            lease_expires_at = ?, updated_at = ? WHERE id = ?`),
+        rotate: db.prepare(`UPDATE agent_tasks SET claim_token_hash = ?, updated_at = ? WHERE id = ?`),
+        renew: db.prepare(`UPDATE agent_tasks SET lease_expires_at = ?, updated_at = ? WHERE id = ?`),
+        expireOne: db.prepare(`UPDATE agent_tasks SET status = 'queued', claimed_by = NULL, claim_token_hash = NULL,
+            lease_expires_at = NULL, updated_at = ? WHERE id = ? AND status = 'claimed'`),
+        finish: db.prepare(`UPDATE agent_tasks SET status = ?, outcome = ?, result_body = ?, evidence = ?,
+            claim_token_hash = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE id = ?`),
+        batchById: db.prepare(`SELECT * FROM agent_batches WHERE batch_id = ?`),
+        batchMine: db.prepare(`SELECT * FROM agent_batches WHERE worker = ? AND batch_id = ?`),
+        batchAdd: db.prepare(`INSERT INTO agent_batches (worker, batch_id, task_ids, created_at) VALUES (?, ?, ?, ?)`),
+        requestGet: db.prepare(`SELECT response FROM agent_requests WHERE worker = ? AND request_id = ?`),
+        requestAdd: db.prepare(`INSERT INTO agent_requests (worker, request_id, response, created_at) VALUES (?, ?, ?, ?)`),
+        enqueueReplay: db.prepare(`SELECT * FROM agent_tasks WHERE enqueue_request_id = ?`),
+        enqueueAdd: db.prepare(`INSERT INTO agent_tasks (id, kind, payload, status, revision, enqueue_request_id, created_at, updated_at)
+            VALUES (?, ?, ?, 'queued', 1, ?, ?, ?)`),
+    };
+
+    const descriptor = (row, token) => ({
+        task_id: row.id,
+        kind: row.kind,
+        revision: Number(row.revision),
+        claim_token: token,
+        lease_expires_at: iso(row.lease_expires_at),
+    });
+
+    /** The worker a request acts as, or null. Service-token mode first, then the dot's scoped OAuth token. */
+    async function workerOf(req) {
+        const header = String(req.headers.authorization || '');
+        if (!header.startsWith('Bearer ')) return null;
+        const token = header.slice(7).trim();
+        if (!token) return null;
+        try {
+            const svc = await auth.verifyService(token);
+            if (svc.ok) {
+                if (/^app:/.test(String(svc.claims.sub))) return null;
+                if (allows(svc.claims, CAPS.agentsWork).allowed) return String(svc.claims.sub);
+                return null;
+            }
+        } catch { /* fall through to the scoped token */ }
+        try {
+            const user = await auth.verifyScopedUser(token);
+            if (!user) return null;
+            if (user.client_id !== 'dot') return null;
+            if (!String(user.scope || '').split(/\s+/).includes('agents.tasks')) return null;
+            if (!SUBJECT_RE.test(String(user.subject_id || ''))) return null;
+            return String(user.subject_id);
+        } catch {
+            return null;
+        }
+    }
+
+    /** A stored idempotent answer for (worker, request_id), or null. */
+    async function replayOf(worker, requestId) {
+        if (!requestId) return null;
+        const row = await q.requestGet.get(worker, requestId);
+        return row ? JSON.parse(row.response) : null;
+    }
+
+    async function remember(worker, requestId, response) {
+        if (!requestId) return;
+        await q.requestAdd.run(worker, requestId, JSON.stringify(response), now());
+    }
+
+    /** The row behind a claim token, with the holder and lease rules applied. `t` is a transaction handle's db. */
+    async function claimedRow(worker, token) {
+        const row = await q.byToken.get(hashToken(token || ''));
+        if (!row) throw new ToolError('claim_not_found', 'no live claim holds that token');
+        if (row.claimed_by !== worker) throw new ToolError('wrong_worker', 'that claim belongs to another worker');
+        if (row.status !== 'claimed') throw new ToolError('not_claimed', `the task is ${row.status}, not claimed`);
+        if (row.lease_expires_at == null || Number(row.lease_expires_at) <= now()) {
+            await q.expireOne.run(now(), row.id);
+            throw new ToolError('lease_expired', 'the lease expired and the task was requeued; claim it again');
+        }
+        return row;
+    }
+
+    async function claimTasks(worker, args) {
+        const batchId = args.batch_id == null ? null : String(args.batch_id);
+        if (batchId !== null && (batchId.length < 1 || batchId.length > 128)) throw new ToolError('invalid_params', 'batch_id must be 1..128 characters');
+        let limit = MAX_LEASES;
+        if (args.limit !== undefined) {
+            if (!Number.isInteger(args.limit) || args.limit < 1) throw new ToolError('invalid_params', 'limit must be a positive whole number');
+            limit = Math.min(args.limit, MAX_LEASES);
+        }
+        return await db.tx(async () => {
+            const t = now();
+            await q.expire.run(t, t);
+            if (batchId) {
+                const any = await q.batchMine.get(worker, batchId);
+                if (!any) {
+                    const other = await q.batchById.get(batchId);
+                    if (other) throw new ToolError('batch_conflict', 'that batch_id belongs to another worker');
+                } else {
+                    // Idempotent replay: the same tasks still leased to this worker, tokens rotated.
+                    const ids = JSON.parse(any.task_ids);
+                    const out = [];
+                    for (const id of ids) {
+                        const row = await q.byIdForUpdate.get(id);
+                        if (row && row.status === 'claimed' && row.claimed_by === worker) {
+                            const token = newClaimToken();
+                            await q.rotate.run(hashToken(token), t, id);
+                            out.push(descriptor(row, token));
+                        }
+                    }
+                    return { tasks: out };
+                }
+            }
+            const active = (await q.activeCount.get(worker)).n;
+            const want = Math.min(limit, MAX_LEASES - active);
+            if (want <= 0) return { tasks: [] };
+            const rows = await q.queued.all(want);
+            const out = [];
+            const ids = [];
+            for (const row of rows) {
+                const token = newClaimToken();
+                const lease = t + leaseMs;
+                await q.claim.run(worker, hashToken(token), lease, t, row.id);
+                ids.push(row.id);
+                out.push(descriptor({ ...row, lease_expires_at: lease }, token));
+            }
+            if (batchId && ids.length) await q.batchAdd.run(worker, batchId, JSON.stringify(ids), t);
+            return { tasks: out };
+        });
+    }
+
+    async function getTask(worker, args) {
+        if (typeof args.claim_token !== 'string' || !args.claim_token) throw new ToolError('invalid_params', 'claim_token is required');
+        return await db.tx(async () => {
+            const row = await claimedRow(worker, args.claim_token);
+            return {
+                task_id: row.id,
+                kind: row.kind,
+                revision: Number(row.revision),
+                payload: JSON.parse(row.payload),
+                lease_expires_at: iso(row.lease_expires_at),
+            };
+        });
+    }
+
+    async function reportProgress(worker, args) {
+        if (typeof args.claim_token !== 'string' || !args.claim_token) throw new ToolError('invalid_params', 'claim_token is required');
+        const requestId = args.request_id == null ? null : String(args.request_id);
+        const replay = await replayOf(worker, requestId);
+        if (replay) return replay;
+        const response = await db.tx(async () => {
+            const row = await claimedRow(worker, args.claim_token);
+            const t = now();
+            const lease = t + leaseMs;
+            await q.renew.run(lease, t, row.id);
+            const out = { task_id: row.id, lease_expires_at: iso(lease) };
+            await remember(worker, requestId, out);
+            return out;
+        });
+        return response;
+    }
+
+    /** Publish agents.task.completed@1 internally (the usage rollup's shape). Kept outside the submit transaction:
+     * the result stands either way, and an idempotent replay never publishes twice. */
+    async function publishCompleted(row, evidence) {
+        try {
+            const payload = {
+                task_id: row.id,
+                kind: row.kind,
+                revision: Number(row.revision),
+                outcome: row.outcome,
+                worker: row.claimed_by,
+                evidence,
+                completed_at: iso(row.completed_at),
+            };
+            const envelope = {
+                event_id: ids.newId('event'), event_type: 'agents.task.completed', version: 1, source: 'events',
+                actor: { type: 'service', id: 'events' }, timestamp: iso(now()),
+                subject: { type: 'task', id: row.id }, visibility: 'internal', priority: 'important',
+                trace_id: crypto.randomBytes(16).toString('hex'), payload,
+            };
+            const v = validate('events.event-envelope@1', envelope);
+            if (!v.valid) { log.error(`[agents] completed envelope invalid: ${JSON.stringify(v.errors)}`); return; }
+            if (capabilities.get('agents.task.completed')) {
+                const p = validate('agents.task.completed@1', payload);
+                if (!p.valid) { log.error(`[agents] completed payload invalid: ${JSON.stringify(p.errors)}`); return; }
+            }
+            await store.insertBatch([envelope], { publisher: 'svc:events', requestId: null });
+        } catch (err) {
+            log.error(`[agents] publishing agents.task.completed for ${row.id} failed: ${err.message}`);
+        }
+    }
+
+    async function submitResult(worker, args) {
+        if (typeof args.claim_token !== 'string' || !args.claim_token) throw new ToolError('invalid_params', 'claim_token is required');
+        if (!Number.isInteger(args.revision) || args.revision < 1) throw new ToolError('invalid_params', 'revision must be a positive whole number');
+        if (!OUTCOMES.includes(args.outcome)) throw new ToolError('invalid_params', `outcome must be one of ${OUTCOMES.join('|')}`);
+        if (typeof args.body !== 'string' || Buffer.byteLength(args.body) > MAX_BODY_BYTES) throw new ToolError('invalid_params', `body must be text of at most ${MAX_BODY_BYTES} bytes`);
+        const ev = args.evidence || {};
+        for (const k of ['model', 'effort', 'run_ref']) {
+            if (typeof ev[k] !== 'string' || !ev[k] || ev[k].length > 200) throw new ToolError('invalid_params', `evidence.${k} is required (at most 200 characters)`);
+        }
+        const evidence = { model: ev.model, effort: ev.effort, run_ref: ev.run_ref };
+        const requestId = args.request_id == null ? null : String(args.request_id);
+        const replay = await replayOf(worker, requestId);
+        if (replay) return replay;
+        const finished = await db.tx(async () => {
+            const row = await claimedRow(worker, args.claim_token);
+            if (Number(row.revision) !== args.revision) {
+                throw new ToolError('revision_mismatch', `the task is at revision ${Number(row.revision)}, not ${args.revision}`);
+            }
+            const t = now();
+            await q.finish.run(args.outcome, args.outcome, args.body, JSON.stringify(evidence), t, t, row.id);
+            const out = { task_id: row.id, status: args.outcome, revision: Number(row.revision) };
+            await remember(worker, requestId, out);
+            return { ...row, outcome: args.outcome, completed_at: t };
+        });
+        await publishCompleted(finished, evidence);
+        return { task_id: finished.id, status: finished.outcome, revision: Number(finished.revision) };
+    }
+
+    const toolHandlers = {
+        claim_tasks: claimTasks,
+        get_task: getTask,
+        report_progress: reportProgress,
+        submit_result: submitResult,
+    };
+
+    const rpcError = (id, code, message) => ({ jsonrpc: '2.0', id: id === undefined ? null : id, error: { code, message } });
+    const rpcResult = (id, result) => ({ jsonrpc: '2.0', id, result });
+
+    async function handleMessage(worker, msg) {
+        if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+            return rpcError(msg && msg.id, -32600, 'invalid request: expected a JSON-RPC 2.0 message');
+        }
+        const isNotification = msg.id === undefined;
+        const id = isNotification ? null : msg.id;
+        try {
+            switch (msg.method) {
+                case 'initialize':
+                    return isNotification ? null : rpcResult(id, {
+                        protocolVersion: PROTOCOL_VERSION,
+                        capabilities: { tools: {} },
+                        serverInfo: { name: 'openvibe-agents', version: '1' },
+                    });
+                case 'notifications/initialized':
+                case 'notifications/cancelled':
+                    return null;
+                case 'ping':
+                    return isNotification ? null : rpcResult(id, {});
+                case 'tools/list':
+                    return isNotification ? null : rpcResult(id, { tools: TOOLS });
+                case 'tools/call': {
+                    const params = msg.params || {};
+                    const fn = toolHandlers[params.name];
+                    if (!fn) return isNotification ? null : rpcError(id, -32602, `unknown tool ${params.name}`);
+                    const args = params.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+                    const out = await fn(worker, args);
+                    if (isNotification) return null;
+                    return rpcResult(id, {
+                        content: [{ type: 'text', text: JSON.stringify(out) }],
+                        structuredContent: out,
+                    });
+                }
+                default:
+                    return isNotification ? null : rpcError(id, -32601, `method not found: ${msg.method}`);
+            }
+        } catch (err) {
+            if (err instanceof ToolError) {
+                if (isNotification) return null;
+                return rpcResult(id, {
+                    content: [{ type: 'text', text: `${err.code}: ${err.message}` }],
+                    structuredContent: { ok: false, error: err.code, message: err.message },
+                    isError: true,
+                });
+            }
+            throw err;
+        }
+    }
+
+    // POST /mcp/agents (Streamable HTTP, JSON in and out; GET/DELETE are 405: no server stream, no sessions).
+    const mcpRouter = express.Router();
+    mcpRouter.use(express.json({ limit: '128kb' }));
+    mcpRouter.post('/', async (req, res, next) => {
+        try {
+            const worker = await workerOf(req);
+            if (!worker) {
+                res.set('WWW-Authenticate', `Bearer resource_metadata="${config.baseUrl}/.well-known/oauth-protected-resource", scope="agents.tasks"`);
+                return res.status(401).json(rpcError(null, -32001, 'unauthorized: a service token with events.agents.work, or the dot OAuth token with scope agents.tasks'));
+            }
+            const body = req.body;
+            const messages = Array.isArray(body) ? body : [body];
+            const answers = [];
+            for (const msg of messages) {
+                const answer = await handleMessage(worker, msg);
+                if (answer) answers.push(answer);
+            }
+            if (!answers.length) return res.status(202).end();
+            return res.json(Array.isArray(body) ? answers : answers[0]);
+        } catch (err) {
+            return next(err);
+        }
+    });
+    const methodNotAllowed = (_req, res) => res.status(405).set('Allow', 'POST').json(rpcError(null, -32000, 'this bridge is stateless: POST JSON-RPC only (the dot pulls on its schedule)'));
+    mcpRouter.get('/', methodNotAllowed);
+    mcpRouter.delete('/', methodNotAllowed);
+
+    // The orchestrator side: enqueue (idempotent on request_id) and read a task's result.
+    const enqueueRouter = express.Router();
+    enqueueRouter.use(express.json({ limit: '128kb' }));
+    enqueueRouter.use(auth.requireCap(CAPS.agentsEnqueue, { requireService: true }));
+    enqueueRouter.post('/', async (req, res, next) => {
+        try {
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
+            const kind = typeof body.kind === 'string' ? body.kind : '';
+            if (!KIND_RE.test(kind)) return http.sendProblem(res, 400, 'agents.invalid_kind', { detail: 'kind must be a lowercase slug (a-z, then letters, digits, _ . -)' });
+            const payloadText = JSON.stringify(body.payload === undefined ? null : body.payload);
+            if (Buffer.byteLength(payloadText) > MAX_BODY_BYTES) return http.sendProblem(res, 400, 'agents.payload_too_large', { detail: `payload must serialize to at most ${MAX_BODY_BYTES} bytes` });
+            const requestId = body.request_id == null ? null : String(body.request_id);
+            if (requestId !== null && (requestId.length < 1 || requestId.length > 128)) return http.sendProblem(res, 400, 'agents.invalid_request_id', { detail: 'request_id must be 1..128 characters' });
+            if (requestId) {
+                const existing = await q.enqueueReplay.get(requestId);
+                if (existing) return res.status(200).json({ task_id: existing.id, kind: existing.kind, revision: Number(existing.revision), status: existing.status });
+            }
+            const id = ids.newId('task');
+            const enqueuedAt = now();
+            await q.enqueueAdd.run(id, kind, payloadText, requestId, enqueuedAt, enqueuedAt);
+            log.log(`[agents] task ${id} queued (kind ${kind}); no doorbell subscriber — the dot pulls on schedule`);
+            return res.status(201).json({ task_id: id, kind, revision: 1, status: 'queued' });
+        } catch (err) {
+            return next(err);
+        }
+    });
+    enqueueRouter.get('/:id', async (req, res, next) => {
+        try {
+            const row = await q.byId.get(String(req.params.id));
+            if (!row) return http.sendProblem(res, 404, 'agents.not_found', { detail: 'no such task' });
+            return res.json({
+                task_id: row.id,
+                kind: row.kind,
+                status: row.status,
+                revision: Number(row.revision),
+                claimed_by: row.claimed_by,
+                lease_expires_at: row.lease_expires_at == null ? null : iso(row.lease_expires_at),
+                outcome: row.outcome,
+                result_body: row.result_body,
+                evidence: row.evidence ? JSON.parse(row.evidence) : null,
+                created_at: iso(row.created_at),
+                completed_at: row.completed_at == null ? null : iso(row.completed_at),
+            });
+        } catch (err) {
+            return next(err);
+        }
+    });
+
+    // RFC 9728 protected-resource metadata: how a client finds Network (the authorization server) to get a token.
+    function resourceMetadata(_req, res) {
+        res.json({
+            resource,
+            authorization_servers: [config.issuer],
+            scopes_supported: ['agents.tasks'],
+            bearer_methods_supported: ['header'],
+        });
+    }
+
+    return { mcpRouter, enqueueRouter, resourceMetadata };
+}
+
+module.exports = { createAgentsBridge, MAX_LEASES };
