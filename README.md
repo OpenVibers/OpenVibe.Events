@@ -49,6 +49,8 @@ These four are `internal` in `openvibe-contracts` (never granted to developer ap
 
 Sandbox tokens (`env: sandbox`, developer apps only) are accepted only on the developer-app routes; every other route answers `401 token.sandbox_refused`. App tokens are never judged on a first-party capability: an app token on an operator route is a `403`.
 
+The agent task bridge at `/mcp/agents` has its own worker credential, separate from the JSON API tokens: either a first-party OpenVibe.Network service token holding `events.agents.work` (developer-app tokens are never workers), or the scoped OAuth token for `client_id` `dot` with the `agents.tasks` scope. The loopback enqueue side `/internal/agent-tasks` takes a service token holding `events.agents.enqueue` only.
+
 Errors are RFC 9457 problem+json (`openvibe-contracts` `http.problem`) with a stable `code`.
 
 ### Per-actor limits
