@@ -32,6 +32,8 @@ function details({ siteUrl, apiUrl }) {
         '',
         'Developer apps: an app signs in through OpenVibe.Network (client credentials, audience openvibe.events) and publishes, reads and subscribes on the same routes under the events.app.* capabilities, scoped to its own project and environment. Sandbox events never reach production, app webhook endpoints must be public HTTPS addresses, and per-project quotas are enforced here.',
         '',
+        'Worker credential: the MCP task bridge at /mcp/agents authenticates workers independently of the JSON API: use a first-party OpenVibe.Network service token holding events.agents.work (a developer-app token is never a worker), or the scoped OAuth token for client_id dot with the agents.tasks scope. The loopback enqueue side /internal/agent-tasks uses a service token holding events.agents.enqueue.',
+        '',
         `Realtime: browsers follow topics over server-sent events at ${apiUrl}/realtime/stream with a one-use ticket from OpenVibe.Network; a reconnect resumes from its last cursor, or is told about the gap when the position is too old to replay. Subject-visible events reach only the person they are about, and internal events never reach a browser.`,
         '',
         `The guide is ${GUIDE}. The API and the realtime gateway are at ${apiUrl}; the product home is ${siteUrl}/.`,
@@ -64,14 +66,15 @@ function catalog({ siteUrl, apiUrl }) {
 function createDiscoveryRoutes({ config, releaseLastmod }) {
     const router = express.Router();
     const abs = (p) => seo.absolute(p, config.siteUrl);
+    const apiAbs = (p) => seo.absolute(p, config.baseUrl);
     const commandLine = () => `## Command line
 
 Public API document, release, limits and Markdown with curl and jq:
 
 \`\`\`sh
-curl -fsS "${abs('/openapi.json')}" | jq '.paths | keys | length'
-curl -fsS "${abs('/release.json')}" | jq '{service, release}'
-curl -fsS "${abs('/limits.json')}" | jq '.limits | map(.id)'
+curl -fsS "${apiAbs('/openapi.json')}" | jq '.paths | keys | length'
+curl -fsS "${apiAbs('/release.json')}" | jq '{service, release}'
+curl -fsS "${apiAbs('/limits.json')}" | jq '.limits | map(.id)'
 curl -fsS -H "Accept: text/markdown" "${abs('/')}" | head -20
 \`\`\``;
 
@@ -94,7 +97,7 @@ curl -fsS -H "Accept: text/markdown" "${abs('/')}" | head -20
             sections: [
                 ...pages.filter((s) => s.title === 'Start here').map((s) => ({ title: s.title, links: s.links.map((l) => ({ title: l.title, url: l.url, ...(l.note ? { note: l.note } : {}) })) })),
                 { title: 'API and agents', links: [
-                    { title: 'OpenAPI 3.1 document', url: abs('/openapi.json'), note: 'the public Events API' },
+                    { title: 'OpenAPI 3.1 document', url: apiAbs('/openapi.json'), note: 'the public Events API' },
                     { title: 'Agent descriptor', url: abs('/.well-known/agent.json'), note: 'API, OpenAPI, MCP and policy' },
                     { title: 'MCP servers', url: abs('/.well-known/mcp.json'), note: "Events' MCP server at /mcp/agents and the OpenVibe network MCP server" },
                     { title: 'The OpenVibe network for agents', url: 'https://openvibe.network/agents', note: 'every site and tool, MCP tools and CLI recipes' },

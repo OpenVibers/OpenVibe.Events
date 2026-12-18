@@ -63,6 +63,26 @@ async function check(name, fn) {
             assert.match(html.headers.get('content-type') || '', /^text\/html/);
         });
 
+        await check('separate API and site origins: API recipes use the API origin and the home twin uses the site origin', async () => {
+            const separate = await boot({ env: { BASE_URL: 'https://api.openvibe.events', EVENTS_SITE_URL: 'https://openvibe.events' } });
+            try {
+                const llms = await request(separate.base, 'GET', '/llms.txt');
+                assert.strictEqual(llms.status, 200);
+                assert.ok(llms.text.includes('curl -fsS "https://api.openvibe.events/openapi.json" | jq \'.paths | keys | length\''), 'OpenAPI recipe uses the API origin');
+                assert.ok(llms.text.includes('curl -fsS "https://api.openvibe.events/release.json" | jq \'{service, release}\''), 'release recipe uses the API origin');
+                assert.ok(llms.text.includes('curl -fsS "https://api.openvibe.events/limits.json" | jq \'.limits | map(.id)\''), 'limits recipe uses the API origin');
+                assert.ok(llms.text.includes('curl -fsS -H "Accept: text/markdown" "https://openvibe.events/" | head -20'), 'home Markdown recipe uses the site origin');
+                assert.ok(llms.text.includes('[OpenAPI 3.1 document](https://api.openvibe.events/openapi.json)'), 'OpenAPI link uses the API origin');
+                assert.ok(llms.text.includes('[OpenVibe.Events home](https://openvibe.events/'), 'home link uses the site origin');
+                const full = await request(separate.base, 'GET', '/llms-full.txt');
+                assert.strictEqual(full.status, 200);
+                assert.ok(full.text.includes('curl -fsS "https://api.openvibe.events/openapi.json"'), 'llms-full API recipe uses the API origin');
+                assert.ok(full.text.includes('curl -fsS -H "Accept: text/markdown" "https://openvibe.events/"'), 'llms-full home twin uses the site origin');
+            } finally {
+                await separate.stop();
+            }
+        });
+
         await check('llms.txt has one Command line block, agent links and Optional last; llms-full keeps recipes first', async () => {
             const r = await request(h.base, 'GET', '/llms.txt');
             assert.strictEqual(r.status, 200);
@@ -76,6 +96,8 @@ async function check(name, fn) {
             assert.ok(text.includes('https://openvibe.events/.well-known/mcp.json'), 'MCP card linked');
             assert.ok(text.includes('https://openvibe.events/openapi.json'), 'OpenAPI linked');
             assert.ok(text.includes('https://openvibe.network/agents'), 'network front door linked');
+            assert.ok(text.includes('Worker credential: the MCP task bridge at /mcp/agents authenticates workers independently'), 'worker credential documented separately');
+            assert.ok(text.includes('events.agents.work') && text.includes('agents.tasks') && text.includes('events.agents.enqueue'), 'worker credential modes named');
             assert.ok(text.includes('```\n\n## Optional\n'), 'Command line ends before Optional');
             assert.ok(text.includes('\n## Optional\n') && text.lastIndexOf('\n## ') === text.indexOf('\n## Optional\n'), 'Optional remains last');
             assert.ok(!text.includes('https://openvibe.events/auth/') && !text.includes('https://openvibe.events/internal'), 'private paths absent');
