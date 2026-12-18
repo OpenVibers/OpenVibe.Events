@@ -19,7 +19,12 @@ async function check(name, fn) {
             const agent = await request(h.base, 'GET', '/.well-known/agent.json');
             assert.strictEqual(agent.status, 200);
             assert.strictEqual(agent.body.id, 'events');
-            assert.deepStrictEqual(agent.body.mcp, { transport: 'streamable-http', url: 'https://openvibe.events/mcp/agents' });
+            assert.strictEqual(agent.body.home, 'https://openvibe.events');
+            assert.strictEqual(agent.body.api, 'https://openvibe.events/api/v1');
+            assert.strictEqual(agent.body.openapi, 'https://openvibe.events/openapi.json');
+            assert.strictEqual(agent.body.mcp.transport, 'streamable-http');
+            assert.strictEqual(agent.body.mcp.url, 'https://openvibe.events/mcp/agents');
+            assert.ok(agent.body.mcp.auth.includes('events.agents.work') && agent.body.mcp.auth.includes('agents.tasks'), 'Events MCP names its own worker auth');
 
             for (const path of ['/.well-known/mcp.json', '/.well-known/mcp']) {
                 const mcp = await request(h.base, 'GET', path);
@@ -27,7 +32,7 @@ async function check(name, fn) {
                 assert.match(mcp.headers.get('content-type') || '', /^application\/json/);
                 assert.strictEqual(mcp.headers.get('cache-control'), 'public, max-age=3600');
                 assert.strictEqual(mcp.body.site, 'openvibe.events');
-                assert.ok(mcp.body.servers.some((s) => s.url === 'https://openvibe.events/mcp/agents' && s.transport === 'streamable-http'), 'Events own MCP server');
+                assert.ok(mcp.body.servers.some((s) => s.url === 'https://openvibe.events/mcp/agents' && s.transport === 'streamable-http' && /events\.agents\.work/.test(s.auth || '') && /agents\.tasks/.test(s.auth || '')), 'Events own MCP server with its worker auth');
                 assert.ok(mcp.body.servers.some((s) => s.url === 'https://openvibe.services/mcp' && s.transport === 'streamable-http'), 'network MCP server');
                 assert.strictEqual(mcp.body.agentCard, 'https://openvibe.events/.well-known/agent.json');
                 assert.strictEqual(mcp.body.llms, 'https://openvibe.events/llms.txt');
@@ -78,6 +83,22 @@ async function check(name, fn) {
                 assert.strictEqual(full.status, 200);
                 assert.ok(full.text.includes('curl -fsS "https://api.openvibe.events/openapi.json"'), 'llms-full API recipe uses the API origin');
                 assert.ok(full.text.includes('curl -fsS -H "Accept: text/markdown" "https://openvibe.events/"'), 'llms-full home twin uses the site origin');
+                const agent = await request(separate.base, 'GET', '/.well-known/agent.json');
+                assert.strictEqual(agent.status, 200);
+                assert.strictEqual(agent.body.home, 'https://openvibe.events', 'agent home stays on the site origin');
+                assert.strictEqual(agent.body.api, 'https://api.openvibe.events/api/v1', 'agent API uses the API origin');
+                assert.strictEqual(agent.body.openapi, 'https://api.openvibe.events/openapi.json', 'agent OpenAPI uses the API origin');
+                assert.strictEqual(agent.body.mcp.url, 'https://api.openvibe.events/mcp/agents', 'agent MCP URL uses the API origin');
+                for (const path of ['/.well-known/mcp.json', '/.well-known/mcp']) {
+                    const mcp = await request(separate.base, 'GET', path);
+                    assert.strictEqual(mcp.status, 200, path);
+                    const own = mcp.body.servers.find((s) => s.name === 'openvibe-events');
+                    assert.ok(own, `${path}: Events own MCP server`);
+                    assert.strictEqual(own.url, 'https://api.openvibe.events/mcp/agents', `${path}: own MCP server uses the API origin`);
+                    assert.ok(/events\.agents\.work/.test(own.auth || '') && /agents\.tasks/.test(own.auth || ''), `${path}: own MCP server carries its worker auth`);
+                    assert.strictEqual(mcp.body.agentCard, 'https://openvibe.events/.well-known/agent.json', `${path}: agent card stays on the site origin`);
+                    assert.strictEqual(mcp.body.llms, 'https://openvibe.events/llms.txt', `${path}: llms stays on the site origin`);
+                }
             } finally {
                 await separate.stop();
             }

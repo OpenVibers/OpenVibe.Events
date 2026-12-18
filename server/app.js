@@ -183,7 +183,7 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
     {
         const agentRouter = express.Router();
         require('openvibe-shared/agent-layer').mount(agentRouter, {
-            descriptor: require('./agent-descriptor'),
+            descriptor: require('./agent-descriptor')(config),
             render: require('./agent-pages').createAgentPages({ config, homeStats }).renderPublicPage,
         });
         app.use((req, res, next) => {
