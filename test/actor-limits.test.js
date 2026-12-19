@@ -51,20 +51,26 @@ t('a read route: 3 a minute per principal, then 429 rate_limited with Retry-Afte
 });
 
 t('health, ready, release.json and metrics are never limited', async () => {
-    for (let i = 0; i < 10; i++) {
-        assert.strictEqual((await get(null, '/api/health')).status, 200);
-        assert.notStrictEqual((await get(null, '/api/ready')).status, 429);
-        assert.strictEqual((await get(null, '/release.json')).status, 200);
-        assert.strictEqual((await get(null, '/metrics')).status, 200);
+    const rounds = await Promise.all(Array.from({ length: 10 }, async () => [
+        (await get(null, '/api/health')).status,
+        (await get(null, '/api/ready')).status,
+        (await get(null, '/release.json')).status,
+        (await get(null, '/metrics')).status,
+    ]));
+    for (const [health, ready, release, metrics] of rounds) {
+        assert.strictEqual(health, 200);
+        assert.notStrictEqual(ready, 429);
+        assert.strictEqual(release, 200);
+        assert.strictEqual(metrics, 200);
     }
 });
 
 t('publish: an app gets 60 requests a minute; the 61st is refused before anything is stored', async () => {
     clock.t = Date.UTC(2026, 8, 27, 12, 5, 0);
-    for (let i = 0; i < 60; i++) {
-        const r = await publish(app, appEvent());
-        assert.strictEqual(r.status, 201, r.text);
-    }
+    // The burst is exactly the limit and the in-process limiter checks and counts synchronously,
+    // so firing together counts the same 60: concurrency cannot sneak a 61st past it.
+    const rs = await Promise.all(Array.from({ length: 60 }, () => publish(app, appEvent())));
+    for (const r of rs) assert.strictEqual(r.status, 201, r.text);
     const before = await h.store.lastSeq();
     const r = await publish(app, appEvent());
     assert.deepStrictEqual([r.status, r.body.code, r.headers.get('retry-after')], [429, 'rate_limited', '60']);
@@ -74,13 +80,14 @@ t('publish: an app gets 60 requests a minute; the 61st is refused before anythin
 
 t('publish: a service gets 600 requests a minute; Network is never refused', async () => {
     clock.t = Date.UTC(2026, 8, 27, 12, 10, 0);
-    for (let i = 0; i < 600; i++) assert.strictEqual((await publish(live, envelope('live'))).status, 201);
+    // Exactly-at-limit bursts fired together (see above): the synchronous check-and-count admits
+    // the first 600 and the next sequential call is the 601st.
+    const rs = await Promise.all(Array.from({ length: 600 }, () => publish(live, envelope('live'))));
+    for (const r of rs) assert.strictEqual(r.status, 201, r.text);
     const r = await publish(live, envelope('live'));
     assert.deepStrictEqual([r.status, r.body.code], [429, 'rate_limited']);
-    for (let i = 0; i < 610; i++) {
-        const n = await publish(network, envelope('network', { event_type: 'network.app.revoked' }));
-        assert.strictEqual(n.status, 201, `Network publish ${i + 1}: ${n.text}`);
-    }
+    const ns = await Promise.all(Array.from({ length: 610 }, () => publish(network, envelope('network', { event_type: 'network.app.revoked' }))));
+    for (let i = 0; i < ns.length; i++) assert.strictEqual(ns[i].status, 201, `Network publish ${i + 1}: ${ns[i].text}`);
 });
 
 t('refusals are counted in events_rate_limited_total', async () => {
