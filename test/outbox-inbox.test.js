@@ -57,10 +57,20 @@ t('publisher fills event_id, timestamp and trace (from traceparent)', async () =
     await assert.rejects(publisher.publish(envelope('media')), (err) => err.status === 403 && err.code === 'events.source_mismatch' && err.permanent);
 });
 
-// The producer's own database: embedded PostgreSQL, like a service's (openvibe-sdk/db).
+// The producer's own database: embedded PostgreSQL, like a service's (openvibe-sdk/db). One instance is
+// reused across sections (MU-T1): a fresh PGlite costs seconds under load, sections run in order and each
+// resets the two client tables (and its own extra table) before use, so it sees exactly a fresh schema.
+// Sections close the handle freely; the real close happens in the stop test.
+let producerInstance = null;
+let producerRealClose = null;
 async function producerDb(extra = '') {
-    const db = createDb({ pglite: true });
-    await db.query(`${extra}${events.outboxSchema()}${events.inboxSchema()}`);
+    if (!producerInstance) {
+        producerInstance = createDb({ pglite: true });
+        producerRealClose = producerInstance.close.bind(producerInstance);
+        producerInstance.close = async () => {};
+    }
+    const db = producerInstance;
+    await db.query(`DROP TABLE IF EXISTS event_outbox, idempotency_receipts, vods, credits CASCADE; ${extra}${events.outboxSchema()}${events.inboxSchema()}`);
     return db;
 }
 
@@ -319,6 +329,6 @@ t('ordered inbox end to end: replaying a dead older revision after a newer one i
     }
 });
 
-t('stop', async () => { await h.stop(); network.close(); });
+t('stop', async () => { await h.stop(); network.close(); if (producerRealClose) await producerRealClose(); });
 
 t.run();
