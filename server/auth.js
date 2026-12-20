@@ -48,6 +48,10 @@ const CAPS = Object.freeze({
     resourceRead: 'events.resource.read',
     // The control API (ADR-048, plan T13 step 10; active since contracts 0.168.0): server/api/resource-control.js.
     resourceControl: 'events.resource.control',
+    // The agent task bridge (server/agents-bridge.js, agent plan section 19): worker tools, and the
+    // orchestrator's enqueue/result side. Registered in openvibe-contracts (events.agents.*).
+    agentsWork: 'events.agents.work',
+    agentsEnqueue: 'events.agents.enqueue',
 });
 
 // ── Capabilities ───────────────────────────────────────────
@@ -170,6 +174,21 @@ function createAuth({ config, keys, store = null }) {
     }
 
     /**
+     * A scoped public-client token → its claims, or null. Network's public clients (the Dock extension,
+     * the owner's dot) get a read-only token under the private issuer `<issuer>/dock` carrying client_id
+     * and scope and no role (server/auth/dock-tokens.js on Network); only the routes that opt in accept
+     * them, and the caller checks client and scope itself. The agent bridge (server/agents-bridge.js)
+     * is the one here, for the dot client and the openvibe.events audience its token names.
+     */
+    async function verifyScopedUser(token) {
+        try {
+            return await sdkAuth.verifyUserToken(token, { ...keys.verifyOptions, issuer: `${config.issuer}/dock`, audience: ['openvibe.events'] });
+        } catch {
+            return null;
+        }
+    }
+
+    /**
      * Express guard for service routes. Sets req.principal = { sub, service, cap, ns, jti }.
      * `requireService` refuses app/mod principals (publish and subscribe act as a service).
      */
@@ -269,7 +288,7 @@ function createAuth({ config, keys, store = null }) {
         return { kind: 'user', subjectId, sub: String(claims.sub) };
     }
 
-    return { verifyService, verifyUser, requireCap, appOrService, realtimeViewer };
+    return { verifyService, verifyUser, verifyScopedUser, requireCap, appOrService, realtimeViewer };
 }
 
 module.exports = { CAPS, createAuth, hasCap, allows, verifyRealtimeTicket, serviceSlug, bearer, cookie };

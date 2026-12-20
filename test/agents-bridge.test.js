@@ -1,0 +1,184 @@
+'use strict';
+// The agent task bridge (12-17, M15, agent plan section 19): MCP worker tools at POST /mcp/agents
+// and the orchestrator's /internal/agent-tasks. Lease cap 6, payloads only to a live claim (a claim
+// answer is a notice: ids and kinds), wrong worker refused, expired leases requeue, revision must
+// match exactly, batches/requests idempotent, and a submit publishes agents.task.completed@1 once.
+const assert = require('assert');
+const crypto = require('crypto');
+const { serviceAuth } = require('openvibe-contracts');
+const { ISSUER, privateKey, boot, request, serviceToken, appToken, userToken, suite } = require('./helpers');
+
+const t = suite('agents-bridge');
+const worker = serviceToken('dot', ['events.agents.work']);
+const other = serviceToken('other', ['events.agents.work']);
+const enqueueTok = serviceToken('ops', ['events.agents.enqueue']);
+const DOT_SUBJECT = 'usr_01JAB2C3D4E5F6G7H8J9K0MNPQ';
+
+/** The dot's scoped OAuth token: Network's private-issuer public-client kind (dock-tokens.js). */
+function dotToken(scope = 'agents.tasks') {
+    const now = Math.floor(Date.now() / 1000);
+    return serviceAuth.signServiceToken({
+        iss: `${ISSUER}/dock`, sub: 57, id: 57, subject_id: DOT_SUBJECT, client_id: 'dot', scope,
+        aud: ['openvibe.network', 'openvibe.events'], iat: now, exp: now + 3600,
+        jti: `tok_${crypto.randomBytes(8).toString('hex')}`,
+    }, privateKey);
+}
+
+let h;
+const rpc = async (token, method, params) => await request(h.base, 'POST', '/mcp/agents', {
+    token, body: { jsonrpc: '2.0', id: 1, method, params },
+});
+const call = async (token, name, args) => {
+    const r = await rpc(token, 'tools/call', { name, arguments: args });
+    assert.strictEqual(r.status, 200, r.text);
+    return r.body.result;
+};
+const toolErr = (result) => {
+    assert.strictEqual(result.isError, true, JSON.stringify(result));
+    return result.structuredContent.error;
+};
+const enqueue = async (kind, payload, requestId) => {
+    const r = await request(h.base, 'POST', '/internal/agent-tasks', { token: enqueueTok, body: { kind, payload, request_id: requestId } });
+    assert.ok(r.status === 201 || r.status === 200, r.text);
+    return r;
+};
+
+t('boot', async () => { h = await boot(); });
+
+t('enqueue needs events.agents.enqueue; a worker token is refused, and request_id replays one task', async () => {
+    const denied = await request(h.base, 'POST', '/internal/agent-tasks', { token: worker, body: { kind: 'probe', payload: {} } });
+    assert.strictEqual(denied.status, 403, denied.text);
+    const a = await enqueue('probe', { n: 1 }, 'enq-1');
+    assert.strictEqual(a.status, 201);
+    const b = await enqueue('probe', { n: 1 }, 'enq-1');
+    assert.strictEqual(b.status, 200);
+    assert.strictEqual(b.body.task_id, a.body.task_id, 'same request_id, same task');
+});
+
+t('MCP surface: initialize and tools/list; unauthenticated is 401 with resource metadata', async () => {
+    const anon = await rpc(null, 'tools/list', {});
+    assert.strictEqual(anon.status, 401, anon.text);
+    assert.ok(String(anon.headers.get('www-authenticate')).includes('oauth-protected-resource'), '401 names the metadata endpoint');
+    const init = await rpc(worker, 'initialize', { protocolVersion: '2024-11-05' });
+    assert.strictEqual(init.body.result.serverInfo.name, 'openvibe-agents');
+    const list = await rpc(worker, 'tools/list', {});
+    assert.deepStrictEqual(list.body.result.tools.map((x) => x.name), ['claim_tasks', 'get_task', 'report_progress', 'submit_result']);
+});
+
+t('claim answers are notices (no payload); get_task returns the body only to the claim holder', async () => {
+    await enqueue('fix', { secret: 'PAYLOAD-SECRET-XYZ' }, 'enq-2');
+    await enqueue('fix', { secret: 'PAYLOAD-SECRET-XYZ' }, 'enq-3');
+    const claimed = await call(worker, 'claim_tasks', {});
+    const tasks = claimed.structuredContent.tasks;
+    assert.strictEqual(tasks.length, 3, 'the probe task from before plus the two fix tasks');
+    assert.ok(!JSON.stringify(claimed).includes('PAYLOAD-SECRET-XYZ'), 'a notice carries no payload');
+    for (const task of tasks) assert.ok(/^[0-9a-f]{64}$/.test(task.claim_token), 'a claim token');
+    const mine = tasks.find((x) => x.kind === 'fix');
+    const got = await call(worker, 'get_task', { claim_token: mine.claim_token });
+    assert.strictEqual(got.structuredContent.payload.secret, 'PAYLOAD-SECRET-XYZ');
+    // Another worker presenting the token is refused, for reading and for submitting.
+    assert.strictEqual(toolErr(await call(other, 'get_task', { claim_token: mine.claim_token })), 'wrong_worker');
+    assert.strictEqual(toolErr(await call(other, 'submit_result', {
+        claim_token: mine.claim_token, revision: 1, outcome: 'completed', body: 'x',
+        evidence: { model: 'm', effort: 'high', run_ref: 'r' },
+    })), 'wrong_worker');
+    h._mine = mine;
+});
+
+t('progress renews the lease; submit needs the exact revision and publishes once, idempotently', async () => {
+    const mine = h._mine;
+    h.clock.advance(60_000);
+    const renewed = await call(worker, 'report_progress', { claim_token: mine.claim_token, request_id: 'prog-1' });
+    assert.ok(Date.parse(renewed.structuredContent.lease_expires_at) > Date.parse(mine.lease_expires_at), 'lease renewed');
+    assert.strictEqual(toolErr(await call(worker, 'submit_result', {
+        claim_token: mine.claim_token, revision: 99, outcome: 'completed', body: 'done',
+        evidence: { model: 'm', effort: 'high', run_ref: 'r' },
+    })), 'revision_mismatch');
+    const submit = {
+        claim_token: mine.claim_token, revision: 1, outcome: 'completed', body: 'PR #1',
+        evidence: { model: 'gpt-6.3-astra', effort: 'high', run_ref: 'run_1' }, request_id: 'sub-1',
+    };
+    const done1 = await call(worker, 'submit_result', submit);
+    assert.deepStrictEqual(done1.structuredContent, { task_id: mine.task_id, status: 'completed', revision: 1 });
+    const done2 = await call(worker, 'submit_result', submit);
+    assert.deepStrictEqual(done2.structuredContent, done1.structuredContent, 'replay answers the same');
+    const events = await h.store.db.prepare(`SELECT payload FROM events WHERE event_type = 'agents.task.completed'`).all();
+    assert.strictEqual(events.length, 1, 'published exactly once');
+    const payload = JSON.parse(events[0].payload);
+    assert.strictEqual(payload.task_id, mine.task_id);
+    assert.strictEqual(payload.outcome, 'completed');
+    assert.deepStrictEqual(payload.evidence, { model: 'gpt-6.3-astra', effort: 'high', run_ref: 'run_1' });
+    assert.ok(!('body' in payload) && !JSON.stringify(payload).includes('PR #1'), 'the event carries no result body');
+    const read = await request(h.base, 'GET', `/internal/agent-tasks/${mine.task_id}`, { token: enqueueTok });
+    assert.strictEqual(read.body.status, 'completed');
+    assert.strictEqual(read.body.result_body, 'PR #1');
+});
+
+t('at most 6 active leases per worker', async () => {
+    const w2 = serviceToken('dot2', ['events.agents.work']);
+    for (let i = 0; i < 8; i++) await enqueue('bulk', { i }, `bulk-${i}`);
+    const six = await call(w2, 'claim_tasks', { limit: 6 });
+    assert.strictEqual(six.structuredContent.tasks.length, 6);
+    const none = await call(w2, 'claim_tasks', {});
+    assert.strictEqual(none.structuredContent.tasks.length, 0, 'a seventh lease is not given');
+    h._w2 = { token: w2, first: six.structuredContent.tasks[0] };
+});
+
+t('an expired lease requeues the task for another worker', async () => {
+    // A fresh boot, so the held task is the only one that can reclaim.
+    const saved = h;
+    h = await boot();
+    try {
+        const expiring = serviceToken('expw', ['events.agents.work']);
+        await enqueue('expiry', { x: 9 }, 'enq-exp');
+        const held = (await call(expiring, 'claim_tasks', { limit: 1 })).structuredContent.tasks[0];
+        h.clock.advance(601_000);   // past the 600 s lease
+        assert.strictEqual(toolErr(await call(expiring, 'get_task', { claim_token: held.claim_token })), 'lease_expired');
+        const again = await call(other, 'claim_tasks', { limit: 1 });
+        const reclaimed = again.structuredContent.tasks[0];
+        assert.strictEqual(reclaimed.task_id, held.task_id, 'the expired task was reclaimed by another worker');
+        assert.notStrictEqual(reclaimed.claim_token, held.claim_token);
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('batch replay returns the same tasks with rotated tokens (the old token dies)', async () => {
+    const w3 = serviceToken('batchy', ['events.agents.work']);
+    await enqueue('batchkind', { x: 1 }, 'enq-batch');
+    const a = await call(w3, 'claim_tasks', { batch_id: 'b1' });
+    const first = a.structuredContent.tasks[0];
+    assert.ok(first, 'claimed');
+    const b = await call(w3, 'claim_tasks', { batch_id: 'b1' });
+    const second = b.structuredContent.tasks[0];
+    assert.strictEqual(second.task_id, first.task_id);
+    assert.notStrictEqual(second.claim_token, first.claim_token);
+    assert.strictEqual(toolErr(await call(w3, 'get_task', { claim_token: first.claim_token })), 'claim_not_found');
+    const got = await call(w3, 'get_task', { claim_token: second.claim_token });
+    assert.strictEqual(got.structuredContent.task_id, first.task_id);
+});
+
+t("the dot's scoped OAuth token works as its subject; other scopes and issuers do not", async () => {
+    await enqueue('oauthkind', { x: 2 }, 'enq-oauth');
+    const claimed = await call(dotToken(), 'claim_tasks', { limit: 1 });
+    const task = claimed.structuredContent.tasks[0];
+    assert.ok(task, 'the dot claimed');
+    assert.strictEqual(toolErr(await call(worker, 'get_task', { claim_token: task.claim_token })), 'wrong_worker',
+        'the claim belongs to the dot subject, not to svc:dot');
+    const noScope = await rpc(dotToken('profile'), 'tools/call', { name: 'claim_tasks', arguments: {} });
+    assert.strictEqual(noScope.status, 401, 'without the agents.tasks scope');
+    const normalUser = await rpc(userToken(), 'tools/call', { name: 'claim_tasks', arguments: {} });
+    assert.strictEqual(normalUser.status, 401, 'a normal session token is not a worker');
+    const app = await rpc(appToken({ cap: ['events.agents.work'] }), 'tools/call', { name: 'claim_tasks', arguments: {} });
+    assert.strictEqual(app.status, 401, 'a developer-app token is never a worker');
+});
+
+t('resource metadata names Network as the authorization server', async () => {
+    const r = await request(h.base, 'GET', '/.well-known/oauth-protected-resource', {});
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual(r.body.authorization_servers, [ISSUER]);
+    assert.deepStrictEqual(r.body.scopes_supported, ['agents.tasks']);
+});
+
+t.run().then(async () => { await h.stop(); }).catch((e) => { console.error(e); process.exit(1); });

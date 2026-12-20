@@ -113,15 +113,15 @@ async function start({
             const r = await store.prune({
                 retentionDays: config.retentionDays, replayRetentionDays: config.replayRetentionDays,
                 receiptRetentionDays: config.receiptRetentionDays, sandboxRetentionDays: config.apps.sandboxRetentionDays,
+                bulk: config.bulkRetention,
             });
-            if (r.events || r.replay || r.receipts) log.log(`[retention] pruned ${r.events} hot events (${r.archived} moved to replay), ${r.replay} replay events, ${r.receipts} receipts`);
+            if (r.events || r.replay || r.receipts) log.log(`[retention] pruned ${r.events} hot events (${r.archived} moved to replay, ${r.bulk || 0} bulk events gone after ${config.bulkRetention.days} days), ${r.replay} replay events, ${r.receipts} receipts`);
         } catch (err) {
             log.error(`[retention] prune failed: ${err.message}`);
         }
     };
     const pruneTimer = setInterval(prune, config.pruneIntervalMs);
     pruneTimer.unref?.();
-    if (config.worker.enabled) await prune();
 
     // Project usage rollups (server/usage.js): each closed hour is stored as events.usage.recorded and
     // fanned out like a published event.
@@ -161,10 +161,14 @@ async function start({
         server.headersTimeout = 66000;
         log.log(`[events] listening on http://${config.host}:${server.address().port}`);
     }
+    // The first prune runs once the server answers, never before: it can take seconds on a big table, and a deploy's
+    // new release has 30 s to report ready (2026-11-15: a 14 s sandbox delete before listen rolled a release back).
+    const firstPrune = config.worker.enabled ? prune() : Promise.resolve();
 
     async function close() {
         if (accountSubscription) accountSubscription.stop();
         clearInterval(pruneTimer);
+        await firstPrune;
         if (usageTimer) clearInterval(usageTimer);
         await billing.stop();
         policies.stop();
@@ -180,7 +184,7 @@ async function start({
         if (!givenDb) await db.close();
     }
 
-    return { config, db, store, keys, keyLoaded, auth, worker, realtime, metrics, app, server, policies, carriers, planner, valkey, close, prune, flushUsage, billing };
+    return { config, db, store, keys, keyLoaded, auth, worker, realtime, metrics, app, server, policies, carriers, planner, valkey, close, prune, firstPrune, flushUsage, billing };
 }
 
 if (require.main === module) {

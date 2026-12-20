@@ -28,8 +28,8 @@ const NETWORK_URL = 'https://openvibe.network';
 const SOURCE = 'https://github.com/OpenVibers/OpenVibe.Events';
 // The site's own places, the same on every page. The guide lives on GitHub, so its row is named for where it goes.
 const NAV_LINKS = [{ label: 'Events', href: '/' }, { label: 'GitHub', href: `${SOURCE}#readme` }];
-const DESCRIPTION = 'The OpenVibe network\'s event bus: publish once and every subscriber gets it signed, retried and replayable, '
-    + 'by webhook, pull or realtime stream.';
+const DESCRIPTION = 'An event bus and webhook delivery service: publish once and every subscriber gets it signed, '
+    + 'retried and replayable — by webhook, pull or realtime stream.';
 
 /**
  * The page's JSON-LD in one script: every node in one @graph, so a page carries exactly one JSON-LD script.
@@ -49,8 +49,8 @@ const HOME_CSP = [
     "font-src 'self' data: https://fonts.gstatic.com https://cdnjs.cloudflare.com",
     "img-src 'self' data: https:",
     // The navbar's Messages count asks Chat (openvibe-shared 4.130.0).
-    "connect-src 'self' https://openvibe.chat https://openvibe.network https://openvibe.events https://cloudflareinsights.com",
-    "frame-src 'self' https://openvibe.network",
+    "connect-src 'self' https://openvibe.chat https://openvibe.network https://openvibe.media https://openvibe.events https://cloudflareinsights.com",
+    "frame-src 'self' https://openvibe.network https://openvibe.chat",
     "frame-ancestors 'none'",
     "object-src 'none'",
     "base-uri 'self'",
@@ -73,7 +73,7 @@ const SERVICES = {
     actor: ['OpenVibe.Actor', 'https://openvibe.actor'], watch: ['OpenVibe.Watch', 'https://openvibe.watch'], codes: ['OpenVibe.Codes', 'https://openvibe.codes'],
     space: ['OpenVibe.Space', 'https://openvibe.space'], run: ['OpenVibe.Run', 'https://openvibe.run'], zone: ['OpenVibe.Zone', 'https://openvibe.zone'],
     food: ['OpenVibe.Food', 'https://openvibe.food'], download: ['OpenVibe.Download', 'https://openvibe.download'], mediahub: ['OpenVibe.Video', 'https://openvibe.video'],
-    openre: ['OpenRestream', 'https://openre.stream'], play: ['OpenVibe Play', 'https://play.openvibe.network'], billing: ['OpenVibe.Billing', null],
+    openre: ['OpenRe.Stream', 'https://openre.stream'], play: ['OpenVibe Play', 'https://play.openvibe.network'], billing: ['OpenVibe.Billing', null],
     app: ['Developer apps', null],
 };
 // Plain words for the public event types people meet most; any other type is shown by its name alone.
@@ -181,7 +181,9 @@ function eventCard(r, cat) {
     const iso = isoDate(r.last);
     const url = serviceUrl(ns);
     const category = url ? `<a href="${esc(url)}">${esc(ns)}</a>` : esc(ns);
-    const when = iso ? `<time datetime="${iso}">${esc(humanDate(r.last))}</time>` : '<span class="hm-event-undated">date not recorded</span>';
+    // data-ov-time: Shared's theme loader says it in the reader's own zone and clock; the UTC words are the fallback for
+    // crawlers and no-script (plan item 13: the home printed UTC to everyone).
+    const when = iso ? `<time datetime="${iso}" data-ov-time="day">${esc(humanDate(r.last))}</time>` : '<span class="hm-event-undated">date not recorded</span>';
     // What every public event is (a signed webhook to each subscriber, a cursor for any reader) is said once, above the
     // list; each card says only its own: what happened, when it last arrived, who published it, how often, its name.
     void category;
@@ -269,7 +271,11 @@ function activity(stats) {
     const events = eventsSection(stats);
     if (!stats) return { statRow: '', who: '', events };
     const tiles = [
-        [stats.day, 'events in the last 24 hours'], [stats.week, 'events this week'], [stats.services.length, 'services published this week'],
+        // One count with the lead's (UI #304, 12-09: the lead said 35 OpenVibe services, this tile 36): OpenVibe's own
+        // services here, people's apps on their own tile.
+        [stats.day, 'events in the last 24 hours'], [stats.week, 'events this week'],
+        [stats.services.filter((r) => r.ns !== 'app').length, 'OpenVibe services published this week'],
+        [stats.services.filter((r) => r.ns === 'app').length, 'apps published this week'],
         [stats.types, 'event types this week'], [stats.subscriptions, `active subscriptions${stats.consumers ? ` from ${fmt(stats.consumers)} consumers` : ''}`],
         [stats.delivered, 'deliveries made in the last 30 days'],
     ].filter(([n]) => n > 0);
@@ -329,7 +335,7 @@ function sections({ apiUrl, stats = null }) {
         `curl -X POST ${apiUrl}/api/v1/subscriptions \\`,
         '  -H "Authorization: Bearer $TOKEN" -H \'Content-Type: application/json\' \\',
         '  -d \'{ "topic_pattern": "app.<project_key>.*", "endpoint": "https://hooks.example.com/openvibe" }\'',
-        '# → { "id": "sub_…", "secret": "whsec_…" }  the secret is shown once',
+        '# returns { "id": "sub_…", "secret": "whsec_…" }  the secret is shown once',
     ].join('\n');
     const pull = [
         `curl "${apiUrl}/api/v1/events?topic=app.<project_key>.*&limit=100" -H "Authorization: Bearer $TOKEN"`,
@@ -435,8 +441,8 @@ const HOME_STYLE = () => '<style>body{margin:0}/* The hero\'s aura is drawn 54px
     // The hero's picture (busScene): publishers and their bars, the flow, the bus, the subscriptions.
     + '.ev-scene{width:min(100%,400px);margin:0 auto;display:grid;gap:10px}'
     + '.ev-scene-pubs{list-style:none;margin:0;padding:12px 14px;display:grid;gap:8px;border:1px solid var(--border,#1f2d47);border-radius:16px;background:var(--bg-secondary,#101828)}'
-    + '.ev-scene-pubs li{display:grid;grid-template-columns:minmax(0,5.5em) minmax(0,1fr) auto;align-items:center;gap:10px;font-size:.9rem;color:var(--text-secondary,#96a7c2)}'
-    + '.ev-scene-pubs span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text-primary,#e6edf7);font-weight:650}'
+    + '.ev-scene-pubs li{display:grid;grid-template-columns:minmax(0,6.75em) minmax(0,1fr) auto;align-items:center;gap:10px;font-size:.9rem;color:var(--text-secondary,#96a7c2)}'
+    + '.ev-scene-pubs span{overflow-wrap:anywhere;white-space:normal;color:var(--text-primary,#e6edf7);font-weight:650}'
     + '.ev-scene-pubs i{height:8px;width:var(--w);border-radius:999px;background:linear-gradient(90deg,var(--accent,#3b82f6),var(--accent-light,#60a5fa));transform-origin:left center;animation:evSceneBar .9s var(--ov-ease-out,ease-out) .3s both}'
     + '.ev-scene-pubs b{font-variant-numeric:tabular-nums;color:var(--text-primary,#e6edf7)}'
     + '.ev-scene-more{margin:-4px 0 0;text-align:center;color:var(--text-muted,#7386a3);font-size:.8rem}'

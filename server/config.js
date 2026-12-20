@@ -6,6 +6,8 @@
  * load(env) is pure so tests can build a config without touching process.env.
  */
 
+const contracts = require('openvibe-contracts');
+
 const int = (v, d) => {
     const n = parseInt(v, 10);
     return Number.isFinite(n) ? n : d;
@@ -19,6 +21,30 @@ const list = (v, d) => (v == null || v === '' ? d : String(v).split(',').map(s =
  * svc:media-hub publishes mediahub.*.
  */
 const namespaceOf = (source) => String(source).replace(/-/g, '');
+/** Event types each producer's openvibe-contracts manifest declares outside its own namespace (media -> views.milestone). */
+function declaredForeignTypes() {
+    const out = new Map();
+    let manifests = [];
+    try { manifests = contracts.services.manifests || []; } catch { /* no manifest */ }
+    for (const m of manifests) {
+        const id = m && (m.id || m.service);
+        if (!id) continue;
+        const own = namespaceOf(id);
+        const set = new Set();
+        for (const t of m.eventsProduced || []) {
+            const type = String(t);
+            if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(type)) continue;
+            if (type.split('.')[0] === own) continue;
+            set.add(type);
+        }
+        if (set.size) out.set(id, set);
+    }
+    return out;
+}
+const DECLARED_FOREIGN_TYPES = declaredForeignTypes();
+const declaredFor = (source) => DECLARED_FOREIGN_TYPES.get(source) || new Set();
+// The producer's own namespace is a prefix; a declared foreign type is allowed as that exact type, never its namespace.
+const prefixesFor = (source) => [...new Set([`${namespaceOf(source)}.`, ...declaredFor(source)])];
 const DEFAULT_SOURCES = ['live', 'media', 'network', 'community', 'chat', 'openre', 'billing', 'tips',
     'vip', 'ai', 'games', 'tools', 'codes', 'host', 'sources', 'search',
     // Publication products (Waves 16-19): each publishes <product>.<type>.<action> via openvibe-publishing.
@@ -88,7 +114,7 @@ const DEFAULT_SHARED_PREFIXES = ['provider.', 'share.', 'agent.', 'agents.'];
 
 
 function sourcePrefixes(env) {
-    let map = Object.fromEntries(DEFAULT_SOURCES.map(s => [s, [`${namespaceOf(s)}.`]]));
+    let map = Object.fromEntries(DEFAULT_SOURCES.map(s => [s, prefixesFor(s)]));
     if (env.EVENTS_SOURCE_PREFIXES) {
         // JSON { "<source>": ["<source>.x.", ...] } replaces the default map.
         map = JSON.parse(env.EVENTS_SOURCE_PREFIXES);
@@ -98,9 +124,12 @@ function sourcePrefixes(env) {
         // app.* event types and app-<ulid> sources belong to developer apps (events.app.publish) only.
         if (source === 'app' || source.startsWith('app-')) throw new Error(`EVENTS_SOURCE_PREFIXES: "${source}" is reserved for developer apps`);
         if (!Array.isArray(prefixes) || !prefixes.length) throw new Error(`EVENTS_SOURCE_PREFIXES: ${source} needs at least one prefix`);
+        const own = namespaceOf(source);
+        const foreign = [...declaredFor(source)];
         for (const p of prefixes) {
-            if (typeof p !== 'string' || p.split('.')[0] !== namespaceOf(source)) {
-                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${namespaceOf(source)}."`);
+            const ok = typeof p === 'string' && (p.split('.')[0] === own || foreign.some((t) => p === t || p.startsWith(`${t}.`)));
+            if (!ok) {
+                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${own}." (or be an event type its Contracts manifest declares)`);
             }
         }
     }
@@ -193,6 +222,14 @@ function load(env = process.env) {
         // hot store, counted from receipt like retentionDays. 0: no replay tier (pruned events are deleted, as before).
         replayRetentionDays: Math.max(0, int(env.EVENTS_REPLAY_RETENTION_DAYS, 365)),
         receiptRetentionDays: int(env.EVENTS_RECEIPT_RETENTION_DAYS, 90),
+        // Bulk events (2026-11-17): projections a service rebuilds from its own data (search index documents, feed items,
+        // market observations) live EVENTS_BULK_RETENTION_DAYS and are never moved to the replay tier. At about 170,000
+        // a day they were three quarters of the store, and a year of replay at that rate would be about 80 GB on a 96 GB
+        // host. EVENTS_BULK_TYPES is a comma list of event types, `*` matching any run of characters.
+        bulkRetention: {
+            days: Math.max(1, int(env.EVENTS_BULK_RETENTION_DAYS, 7)),
+            types: list(env.EVENTS_BULK_TYPES, ['*.index_document.upserted', 'search.document.indexed', 'sources.item.created', 'sources.item.updated', 'trade.observation.created']),
+        },
         pruneIntervalMs: int(env.EVENTS_PRUNE_INTERVAL_MS, 60 * 60 * 1000),
 
         sourcePrefixes: prefixes,
@@ -215,6 +252,11 @@ function load(env = process.env) {
         },
         // /api/ready reports `dlq` degraded (still ready) once more dead deliveries than this wait for replay.
         dlqDegradedAt: int(env.EVENTS_DLQ_DEGRADED_AT, 100),
+        // The agent task bridge (server/agents-bridge.js): how long a claim's lease runs before
+        // report_progress must renew it. The 6-active-leases cap is the plan's, fixed in the bridge.
+        agents: {
+            leaseMs: int(env.EVENTS_AGENT_LEASE_MS, 600000),
+        },
         maxSubscriptionsPerConsumer: int(env.EVENTS_MAX_SUBSCRIPTIONS, 100),
         // Hostname patterns a first-party subscription endpoint may point at (SSRF guard). App
         // subscriptions (events.app.subscribe) use server/egress.js instead: public https only.

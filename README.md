@@ -49,6 +49,8 @@ These four are `internal` in `openvibe-contracts` (never granted to developer ap
 
 Sandbox tokens (`env: sandbox`, developer apps only) are accepted only on the developer-app routes; every other route answers `401 token.sandbox_refused`. App tokens are never judged on a first-party capability: an app token on an operator route is a `403`.
 
+The agent task bridge at `/mcp/agents` has its own worker credential, separate from the JSON API tokens: either a first-party OpenVibe.Network service token holding `events.agents.work` (developer-app tokens are never workers), or the scoped OAuth token for `client_id` `dot` with the `agents.tasks` scope. The loopback enqueue side `/internal/agent-tasks` takes a service token holding `events.agents.enqueue` only.
+
 Errors are RFC 9457 problem+json (`openvibe-contracts` `http.problem`) with a stable `code`.
 
 ### Per-actor limits
@@ -104,6 +106,22 @@ A producer takes back what it published (a deleted chat message) with a directiv
 - Authority is the publish rule: only the owning source (for an app, its own project and environment) can redact. Naming another source's event by id refuses the whole publish with `403 events.redaction_not_allowed`; a subject match never reaches another source. A malformed directive is `422 events.invalid_redaction`. Events carrying a directive are never redacted themselves. No capability beyond `events.event.publish` is needed.
 - Redaction applies to what is stored when the directive arrives; it does not block later events about the same subject.
 - Events stored before a producer published deletions: the one-time `scripts/redact-backfill.js` (chat only) ran on 2026-09-24 and was retired with the move to PostgreSQL (it is in git history).
+
+### Network username snapshots
+
+`network.username.changed@1` and legacy `network.user.updated` must be internal and from Network.
+A subject-visible stream is not a private audit log: browser replay would link old and new handles.
+For the new event, publish a current snapshot only: `{subject_id, identity_version, username,
+display_name, kind}`. The envelope subject must be `{type: 'user', id: subject_id,
+revision: identity_version}`. The registered user's display spelling must differ from the canonical
+lowercase username by ASCII case only. Do not send prior handles, reservations or profile history.
+
+Validation runs before any part of a batch is stored. During the service-by-service rollout a
+local validator enforces v1 until the pinned Contracts release contains this schema. Update the
+pin through the ordinary release process, then remove that fallback. Subscribers must verify the
+v2 signature, deduplicate event IDs, and reject older versions per immutable subject. Missing a
+version is safe for the current label because each event is a snapshot. Reconcile by subject,
+not by a cached alias or account name. Do not order username snapshots by profile revision.
 
 ## Subscriptions and delivery
 
@@ -186,6 +204,8 @@ route; `test/fixtures/github/` holds the recorded payloads.
 | archive | one NDJSON object per month (gzip, with a manifest), outside the database | until an operator deletes it | nothing online; an operator restores a month into replay |
 
 The hourly prune (`EVENTS_PRUNE_INTERVAL_MS`) moves each hot event past `EVENTS_RETENTION_DAYS` into `events_archive` in the transaction that deletes it: 500 rows at a time, locked `FOR UPDATE SKIP LOCKED`, inserted idempotently on `event_id`, so two Events processes pruning at once each move different rows and no event is moved twice. Its deliveries go with the hot row (operator replay to a subscription, `POST /api/v1/deliveries/replay`, reaches hot events only). Replay rows past `EVENTS_REPLAY_RETENTION_DAYS` are then deleted. A pull or SSE resume runs from a cursor in the replay tier into the hot store without a `gap`; `gap` (the same shape) still means the position is older than both tiers or from another epoch. Redaction tombstones replay rows exactly as hot ones, the sandbox and environment rules read them the same way, and a re-publish of an archived `event_id` is still `duplicate: true` with its original `cursor`. Sandbox events never enter replay: they are deleted at `EVENTS_APP_SANDBOX_RETENTION_DAYS`, as before; publish receipts keep `EVENTS_RECEIPT_RETENTION_DAYS`.
+
+**Bulk types** (`EVENTS_BULK_TYPES`, `EVENTS_BULK_RETENTION_DAYS`, 7): projections a service rebuilds from its own data (search index documents, feed items, market observations) are deleted from both tiers after their own days and never moved to replay. On 2026-11-17 they were about 170,000 of 230,000 events a day; a year of replay at that rate would have been about 80 GB on a 96 GB host. The prune deletes them in batches of 5,000, `FOR UPDATE SKIP LOCKED`.
 
 `EVENTS_REPLAY_RETENTION_DAYS=0` keeps the old behaviour exactly: events past `EVENTS_RETENTION_DAYS` are deleted, and the next prune also empties `events_archive`, because no rule would prune the rows left there otherwise. `GET /limits.json` publishes the window as `replay_retention_days`.
 
@@ -452,7 +472,7 @@ implemented service.
 Part of the [OpenVibe network](https://openvibe.network). Built in the open by [OpenVibers](https://github.com/OpenVibers).
 
 <!-- versions:start -->
-- openvibe-contracts: v0.419.0
-- openvibe-sdk: v0.172.0
-- openvibe-shared: v4.275.0
+- openvibe-contracts: v0.478.0
+- openvibe-sdk: v0.227.0
+- openvibe-shared: v4.478.0
 <!-- versions:end -->

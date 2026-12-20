@@ -8,7 +8,8 @@
  *   GET  /api/v1/subscriptions/:id
  *   POST /api/v1/subscriptions/:id/disable | /enable
  *
- * The endpoint must be http(s) on the allow-list (127.0.0.1, *.openvibe.*): server/endpoints.js.
+ * The endpoint must be http(s) on the allow-list (127.0.0.1, *.openvibe.*), and a path under /internal/ only on
+ * 127.0.0.1 (public sites answer it with 404): server/endpoints.js.
  *
  * Developer apps (events.app.subscribe) use the same routes with an app token. The consumer is the
  * app (app:app_<ULID>); the subscription records the token's project_id and env, and delivers only

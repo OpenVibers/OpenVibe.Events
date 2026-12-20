@@ -52,12 +52,20 @@ t('published events show as counts by service, public types and the latest publi
     const events = section(page, 'events-h');
     assert.match(fold(page, 'who'), /<a href="https:\/\/openvibe\.live">OpenVibe\.Live<\/a>/);
     assert.match(events, /A channel went live on OpenVibe\.Live/);
-    assert.match(events, /<time datetime="\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z">/);
+    assert.match(events, /<time datetime="\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z" data-ov-time="day">/);
     assert.match(events, / · from <a href="https:\/\/openvibe\.live">OpenVibe\.Live<\/a> · 2 this week/);
     assert.match(events, /<code>live\.stream\.started<\/code>/);
     assert.match(events, /A post was published on OpenVibe\.Blog/);
     assert.match(events, /<code>blog\.post\.published<\/code>/);
     assert.ok(!page.includes('SECRET-TITLE'));
+
+    // One count (UI #304, 12-09: the lead said 35 OpenVibe services, the tile 36): an app's events are on their own tile,
+    // and the lead and the tile name the same number of OpenVibe services.
+    const withApp = { ...stats, services: [...stats.services, { ns: 'app', n: 2 }] };
+    const both = renderHome({ siteUrl: 'https://openvibe.events', apiUrl: 'https://openvibe.events', stats: withApp });
+    assert.match(both, /<b>2<\/b><span>OpenVibe services published this week<\/span>/);
+    assert.match(both, /<b>1<\/b><span>apps published this week<\/span>/);
+    assert.match(both, / 2 OpenVibe services published to it this week\./, 'the lead says the same 2');
     assert.ok(!page.includes('live.internal.tick'));
     assert.match(page, /<b>4<\/b><span>events this week<\/span>/);
     assert.match(page, / 2 OpenVibe services published to it this week\./);

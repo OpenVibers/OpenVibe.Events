@@ -176,7 +176,7 @@ t('the server-rendered event list: title, real <time datetime>, place, descripti
     assert.strictEqual((page.match(/<link rel="canonical"/g) || []).length, 1);
     const card = /<li class="hm-event"[\s\S]*?<\/li>/.exec(page)[0];
     assert.match(card, /A channel went live on OpenVibe\.Live/, 'the event title');
-    assert.match(card, /<time datetime="2026-10-29T09:41:00\.000Z">/, 'a real <time datetime>');
+    assert.match(card, /<time datetime="2026-10-29T09:41:00\.000Z" data-ov-time="day">/, 'a real <time datetime>, said in the reader\'s own zone');
     assert.match(card, / · from <a href="https:\/\/openvibe\.live">OpenVibe\.Live<\/a> · /, 'the publisher');
     assert.match(card, /3 this week/, 'the count');
     // What every event is, said once above the list (2026-11-02: the same sentence on 24 cards made the page 9 screens).
@@ -244,7 +244,7 @@ t('llms.txt is a plain-text map that starts with the site name', async () => {
     assert.strictEqual(r.status, 200);
     assert.match(r.headers['content-type'], /^text\/plain/);
     assert.ok(r.body.startsWith('# OpenVibe.Events'), r.body.slice(0, 40));
-    assert.ok(r.body.includes("> The OpenVibe network's event bus"), 'the home summary');
+    assert.ok(r.body.includes("> An event bus and webhook delivery service"), 'the home summary');
     assert.ok(r.body.includes('https://github.com/OpenVibers/OpenVibe.Events#readme'), 'the guide');
     assert.ok(r.body.includes(`The API and the realtime gateway are at ${SITE}`), 'the discovery names the API origin');
     assert.ok(r.body.includes('\n## Optional\n'), 'the optional section');
@@ -256,7 +256,7 @@ t('llms-full.txt is the same map in full text, starting with the site name', asy
     assert.strictEqual(r.status, 200);
     assert.match(r.headers['content-type'], /^text\/plain/);
     assert.ok(r.body.startsWith('# OpenVibe.Events'), r.body.slice(0, 40));
-    assert.ok(r.body.includes("> The OpenVibe network's event bus"), 'the home summary');
+    assert.ok(r.body.includes("> An event bus and webhook delivery service"), 'the home summary');
     assert.ok(r.body.includes('## Start here'), 'the /llms.txt sections as pages');
     assert.ok(r.body.includes('### Guide'), 'each page with its full text');
 });
