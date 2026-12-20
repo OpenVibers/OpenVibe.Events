@@ -23,6 +23,7 @@ const { createMetrics } = require('./metrics');
 const { createGuardedPost } = require('./egress');
 const { createBillingReadings } = require('./billing');
 const { createIndexNow } = require('openvibe-shared/indexnow');
+const { createAnalyticsCollect } = require('./analytics-collect');
 const indexnowNotify = require('./indexnow-notify');
 const { gracefulStop, telemetry } = require('openvibe-sdk/service');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
@@ -71,7 +72,11 @@ async function start({
     const accountSend = config.oauth && config.oauth.clientSecret
         ? createNetworkSender({ networkInternalUrl: config.networkInternalUrl, clientId: config.oauth.clientId, clientSecret: config.oauth.clientSecret, fetch: fetchImpl })
         : null;
-    const app = createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLookup, clock, log, valkey, policies, planner, carriers, indexnow, accountData, accountSend });
+    // Analytics P1 collect (plan-analytics-1219): created once at boot from ANALYTICS_INGEST_URL +
+    // ANALYTICS_VISITOR_KEY + Events' own OAuth client. Unset → inert; misconfigured → warned and inert,
+    // never a boot failure (server/analytics-collect.js owns the rules).
+    const analyticsCollect = createAnalyticsCollect({ config, fetchImpl, log });
+    const app = createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLookup, clock, log, valkey, policies, planner, carriers, indexnow, accountData, accountSend, analyticsCollect });
     app.locals.indexnow = indexnow;
     // The pages crawlers see change only with a release, so this boot is the moment to announce them.
     // A no-op without INDEXNOW_KEY.
@@ -197,7 +202,7 @@ if (require.main === module) {
         // class each minute, stored in this service's telemetry_samples table; rows older than 14 days go daily.
         telemetry.init({ service: 'events', sink: createPgTelemetrySink({ db: handles.db, log: console }), skipPrefixes: ['/shared'], intervalMs: 60_000 });
         const telemetryRetention = startTelemetryRetention({ db: handles.db, log: console, olderThanDays: 14 });
-        gracefulStop({ name: 'events', server: handles.server, handles, drainMs: 8000, deadlineMs: 10000, stop: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }] });
+        gracefulStop({ name: 'events', server: handles.server, handles, drainMs: 8000, deadlineMs: 10000, stop: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); await analyticsCollect.stop(); }] });
     }).catch((err) => {
         console.error(`[events] failed to start: ${err.stack || err}`);
         process.exit(1);
