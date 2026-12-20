@@ -272,19 +272,32 @@ t('backpressure: one in flight per subscription, <= maxInflight (20) overall', a
         return new Response(null, { status: 204 });
     };
     const bp = await boot({ deliveryFetch: fetchImpl });
-    for (let i = 0; i < 25; i++) {
-        const r = await request(bp.base, 'POST', '/api/v1/subscriptions', { token: serviceToken(`bp${i}`, ['events.subscription.manage']), body: { topic_pattern: 'live.bp.*', endpoint: 'http://127.0.0.1:9/hook' } });
-        assert.strictEqual(r.status, 201);
+    let draining = null;
+    try {
+        for (let i = 0; i < 25; i++) {
+            const r = await request(bp.base, 'POST', '/api/v1/subscriptions', { token: serviceToken(`bp${i}`, ['events.subscription.manage']), body: { topic_pattern: 'live.bp.*', endpoint: 'http://127.0.0.1:9/hook' } });
+            assert.strictEqual(r.status, 201);
+        }
+        for (let i = 0; i < 3; i++) await request(bp.base, 'POST', '/api/v1/events', { token: live, body: envelope('live', { event_type: 'live.bp.x' }) });
+        draining = bp.worker.drain();
+        try {
+            for (let i = 0; i < 300 && concurrent < 20; i++) await sleep(10);
+            assert.strictEqual(peak, 20, `peak in flight ${peak}`);
+            assert.strictEqual(perSubPeak, 1);
+        } finally {
+            release();
+        }
+        await draining;
+        // Both caps held across ALL 75 deliveries, not only at the gate: later batches count too.
+        assert.ok(peak <= 20, `peak in flight ${peak} exceeded maxInflight`); assert.strictEqual(peak, 20, `peak in flight ${peak}`);
+        assert.strictEqual(perSubPeak, 1, 'never two in flight for one subscription, across every batch');
+        assert.strictEqual((await bp.store.deliveryCounts({ fresh: true })).delivered, 75);
+    } finally {
+        // An early failure must still open the gate and stop the fixture, or the suite hangs on held fetches.
+        release();
+        if (draining) await draining.catch(() => {});
+        await bp.stop();
     }
-    for (let i = 0; i < 3; i++) await request(bp.base, 'POST', '/api/v1/events', { token: live, body: envelope('live', { event_type: 'live.bp.x' }) });
-    const draining = bp.worker.drain();
-    for (let i = 0; i < 300 && concurrent < 20; i++) await sleep(10);
-    assert.strictEqual(peak, 20, `peak in flight ${peak}`);
-    assert.strictEqual(perSubPeak, 1);
-    release();
-    await draining;
-    assert.strictEqual((await bp.store.deliveryCounts({ fresh: true })).delivered, 75);
-    await bp.stop();
 });
 
 t('the real loop delivers without drain()', async () => {
