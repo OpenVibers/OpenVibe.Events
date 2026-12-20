@@ -60,7 +60,8 @@ t('publisher fills event_id, timestamp and trace (from traceparent)', async () =
 // The producer's own database: embedded PostgreSQL, like a service's (openvibe-sdk/db). One instance is
 // reused across sections (MU-T1): a fresh PGlite costs seconds under load, sections run in order and each
 // resets the two client tables (and its own extra table) before use, so it sees exactly a fresh schema.
-// Sections close the handle freely; the real close happens in the stop test.
+// Sections close the handle freely (the stub below); the real close happens once, right after the
+// producer's last section, so no PGlite instance idles open through the independent consumer fixtures.
 let producerInstance = null;
 let producerRealClose = null;
 async function producerDb(extra = '') {
@@ -72,6 +73,14 @@ async function producerDb(extra = '') {
     const db = producerInstance;
     await db.query(`DROP TABLE IF EXISTS event_outbox, idempotency_receipts, vods, credits CASCADE; ${extra}${events.outboxSchema()}${events.inboxSchema()}`);
     return db;
+}
+/** Really close the shared producer (idempotent; a later producerDb() would boot a fresh one). */
+async function producerDone() {
+    if (!producerInstance) return;
+    const close = producerRealClose;
+    producerInstance = null;
+    producerRealClose = null;
+    if (close) await close();
 }
 
 t('outbox: enqueue inside a rolled-back transaction publishes nothing; committed publishes exactly once', async () => {
@@ -190,8 +199,7 @@ t('consumer crash mid-processing + redelivery + replay -> exactly one effect (cr
         }
         assert.strictEqual(await inbox.seen('media', 'evt_x'), false);
     } finally {
-        await stub.close();
-        await consumerDb.close();
+        try { await stub.close(); } finally { await producerDone(); }
     }
 });
 
@@ -329,6 +337,20 @@ t('ordered inbox end to end: replaying a dead older revision after a newer one i
     }
 });
 
-t('stop', async () => { await h.stop(); network.close(); if (producerRealClose) await producerRealClose(); });
+t('stop', async () => {
+    // Every cleanup is attempted and awaited, whatever the others do: a missing or failed Events
+    // shutdown (partial boot) must not skip the stub Network or the shared producer, and a shutdown
+    // rejection surfaces only after all three have run.
+    const errors = [];
+    const attempt = async (fn) => { try { await fn(); } catch (err) { errors.push(err); } };
+    await attempt(async () => { if (h) await h.stop(); });
+    await attempt(async () => {
+        if (!network) return;
+        network.closeAllConnections?.();
+        await new Promise((r) => network.close(() => r()));
+    });
+    await attempt(() => producerDone());
+    if (errors.length) throw errors[0];
+});
 
 t.run();
