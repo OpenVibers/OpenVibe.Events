@@ -96,24 +96,52 @@ function leaks(res, needles) {
     return found;
 }
 
-/** One request; a streaming answer (SSE) is read for `streamMs` and then cut. */
-async function hit(base, method, p, { headers = {}, body, streamMs = 250 } = {}) {
+/**
+ * One request. The answer is told apart from a failure to read one:
+ *   'read'       the body was read (an ordinary answer, a redirect, or a stream that ended on its own)
+ *   'sampled'    a live stream we stopped reading on purpose after `streamMs`
+ *   'unreadable' the reader failed before we chose to stop: the answer could not be read
+ *   'timeout'    the answer did not come back in time
+ *   'refused'    the request never reached the app
+ * Only 'read' and 'sampled' are answers; the other three are not coverage.
+ */
+async function hit(base, method, p, { headers = {}, body, streamMs = 250, timeoutMs = 15000 } = {}) {
     const ac = new AbortController();
     const h = { ...headers };
     let b;
     if (body !== undefined) { if (typeof body === 'string') b = body; else b = JSON.stringify(body); h['content-type'] = h['content-type'] || 'application/json'; }
-    const res = await fetch(base + p, { method, headers: h, body: b, redirect: 'manual', signal: ac.signal });
-    let text = '';
-    if (String(res.headers.get('content-type') || '').includes('text/event-stream')) {
-        const reader = res.body.getReader();
-        const dec = new TextDecoder();
-        const stop = setTimeout(() => ac.abort(), streamMs);
-        try { for (;;) { const { done, value } = await reader.read(); if (done) break; text += dec.decode(value, { stream: true }); } } catch { /* cut */ }
-        clearTimeout(stop);
-    } else {
-        text = await res.text();
+    let timedOut = false;
+    let sampled = false;
+    const deadline = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
+    let res;
+    try {
+        res = await fetch(base + p, { method, headers: h, body: b, redirect: 'manual', signal: ac.signal });
+    } catch {
+        clearTimeout(deadline);
+        return { status: 0, headers: {}, text: '', how: timedOut ? 'timeout' : 'refused' };
     }
-    return { status: res.status, headers: res.headers, text };
+    let text = '';
+    let how = 'read';
+    try {
+        if (String(res.headers.get('content-type') || '').includes('text/event-stream')) {
+            const reader = res.body.getReader();
+            const dec = new TextDecoder();
+            const stop = setTimeout(() => { sampled = true; ac.abort(); }, streamMs);
+            try {
+                for (;;) { const { done, value } = await reader.read(); if (done) break; text += dec.decode(value, { stream: true }); }
+            } catch {
+                how = sampled ? 'sampled' : 'unreadable';
+            } finally {
+                clearTimeout(stop);
+            }
+        } else {
+            text = await res.text();
+        }
+    } catch {
+        how = timedOut ? 'timeout' : 'unreadable';
+    }
+    clearTimeout(deadline);
+    return { status: res.status, headers: res.headers, text, how };
 }
 
 /**
@@ -127,12 +155,16 @@ const CRAWL_CONCURRENCY = 8;
 
 /**
  * Requests every path as every caller ({ who: headers }). `needlesFor(who)` names what that caller
- * must never see. Resolves { found, answered, statuses, byPath }.
+ * must never see. Resolves { found, answered, asked, missed, statuses, byPath, codes }.
+ * An answer that could not be read - an unreadable body, a timeout, a refused request - is not an
+ * answer: it is listed as missed. `codes` carries the problem code of every refusal, so the caller
+ * of the crawler can tell the common parser's refusal from a route's own one.
  */
-async function crawl(base, paths, people, needlesFor, { method = 'GET', body, concurrency = CRAWL_CONCURRENCY } = {}) {
+async function crawl(base, paths, people, needlesFor, { method = 'GET', body, concurrency = CRAWL_CONCURRENCY, streamMs = 250, timeoutMs = 15000 } = {}) {
     const found = [];
     const statuses = {};
     const byPath = {};
+    const codes = {};
     let answered = 0;
     let asked = 0;
     const missed = [];
@@ -144,16 +176,23 @@ async function crawl(base, paths, people, needlesFor, { method = 'GET', body, co
                 const p = queue.shift();
                 asked++;
                 let r;
-                try { r = await hit(base, method, p, { headers, body }); } catch { r = { status: 0, text: '', headers: {} }; missed.push(who + ' ' + method + ' ' + p); }
-                if (r.status) answered++;
+                try { r = await hit(base, method, p, { headers, body, streamMs, timeoutMs }); } catch { r = { status: 0, text: '', headers: {}, how: 'refused' }; }
+                const key = `${who} ${method} ${p}`;
+                if (r.how === 'read' || r.how === 'sampled') answered++;
+                else missed.push(key);
                 const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
                 statuses[cls] = (statuses[cls] || 0) + 1;
-                byPath[`${who} ${method} ${p}`] = r.status;
+                byPath[key] = r.status;
+                if (r.status >= 400) {
+                    let code = null;
+                    try { const j = JSON.parse(r.text); code = (j && typeof j.code === 'string') ? j.code : null; } catch { code = null; }
+                    codes[key] = code;
+                }
                 for (const l of leaks(r, needles)) found.push(`${who}: ${method} ${p} → ${r.status} carries ${l.label} in its ${l.where}`);
             }
         }));
     }
-    return { found, answered, asked, missed, statuses, byPath };
+    return { found, answered, asked, missed, statuses, byPath, codes };
 }
 
 module.exports = { CRAWL_CONCURRENCY, mountPath, listRoutes, expand, pathsFor, forms, leaks, hit, crawl };
