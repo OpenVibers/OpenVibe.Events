@@ -92,6 +92,12 @@ function get(server, path) {
         assert.ok(html.includes('permanent failure'), 'FAQ names permanent failures');
         assert.ok(html.includes('never retried'), 'FAQ says permanent/at-most-once failures are never retried');
         assert.ok(html.includes('public replay window'), 'FAQ bounds browser replay by the public window');
+        assert.ok(html.includes('Signed out, a browser follows public events only'), 'FAQ distinguishes signed-out public SSE');
+        assert.ok(html.includes('across the full retention'), 'FAQ gives signed-in personal events full retention');
+        assert.ok(html.includes('mints a fresh ticket'), 'FAQ says reconnects take a fresh ticket');
+        assert.ok(!html.includes('them, signed and retried</p>'), 'hero scene no longer blanket-promises retries');
+        assert.ok(html.includes('permanent failure is dead at once'), 'webhook guide qualifies final failures');
+        assert.ok(html.includes('permanent failure is dead at once'), 'webhook guide qualifies final failures');
         assert.ok(html.includes('authorized service or app can pull'), 'per-event JSON-LD gates pull by authorization');
     });
 
@@ -108,6 +114,9 @@ function get(server, path) {
         const discoverySrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'discovery.js'), 'utf8');
         assert.ok(discoverySrc.includes('permanent failure is dead at once'), 'discovery names permanent-failure finality');
         assert.ok(discoverySrc.includes('with the read grant can also pull'), 'discovery gates pull by the read grant');
+        assert.ok(discoverySrc.includes('signed out, only public events'), 'discovery distinguishes signed-out public SSE');
+        assert.ok(discoverySrc.includes('fresh one-use ticket per connection'), 'discovery says reconnects take a fresh ticket');
+        assert.ok(discoverySrc.includes('across the full retention'), 'discovery gives personal events full retention');
         assert.ok(!discoverySrc.includes('anything else is retried with backoff and, after the last attempt'), 'discovery no longer blanket-promises retries');
     });
 

@@ -113,7 +113,7 @@ function busScene(stats) {
         + `<ol class="ev-scene-pubs">${rows}</ol>${more > 0 ? `<p class="ev-scene-more">and ${esc(fmt(more))} more ${more === 1 ? 'service' : 'services'}</p>` : ''}`
         + '<div class="ev-scene-flow" aria-hidden="true"><i></i><i></i><i></i></div>'
         + `<p class="ev-scene-bus"><b>The bus</b><span>${esc(fmt(stats.week))} ${Number(stats.week) === 1 ? 'event' : 'events'} this week</span></p>`
-        + (subs ? `<p class="ev-scene-subs"><b>${esc(fmt(subs))}</b> ${subs === 1 ? 'subscription receives' : 'subscriptions receive'} them, signed and retried</p>` : '')
+        + (subs ? `<p class="ev-scene-subs"><b>${esc(fmt(subs))}</b> ${subs === 1 ? 'subscription receives' : 'subscriptions receive'} them, signed, retried under the default policy</p>` : '')
         + '<figcaption>This week, from the bus\'s own counts.</figcaption></figure>';
 }
 const nsOf = (type) => String(type).split('.')[0];
@@ -300,7 +300,7 @@ const FAQ = [
     ['How do I know a webhook really came from Events?', 'Every delivery is signed over its timestamp and raw body (X-OpenVibe-Signature-V2). Check it with verifyDeliveryV2 from openvibe-sdk/events and refuse anything more than five minutes old.'],
     ['What if my endpoint is down?', 'Under the default at-least-once policy the delivery is retried with backoff up to the subscription limit, then waits in the dead-letter queue, where it can be replayed. A permanent failure (an endpoint that may not be called) is dead at once, and an at-most-once event type is never retried. A new subscription can catch up from a point in history.'],
     ['How long are events kept?', 'Thirty days in the hot store for delivery, pulls and replay, then a year in the replay tier for pulls and stream resumes.'],
-    ['Can a browser listen?', 'Yes. Server-sent events at /realtime/stream, authorized per topic with a one-use ticket from OpenVibe.Network. A reconnect resumes from its cursor: authorized events still retained replay first, and anything older — or outside the public replay window — arrives as a gap event naming what was skipped.'],
+    ['Can a browser listen?', 'Yes. Server-sent events at /realtime/stream. Signed out, a browser follows public events only, replayed within the public replay window. Signed in, the page opens the stream with a one-use ticket from OpenVibe.Network and also receives the events about that person, replayed across the full retention. Every reconnect mints a fresh ticket and resumes from its Last-Event-ID cursor; anything older arrives as a gap event naming what was skipped.'],
     ['Are sandbox and production separate?', 'Yes. A developer app\'s sandbox events never reach production apps or subscriptions, and are pruned after seven days.'],
 ];
 
@@ -310,7 +310,7 @@ const FEATURES = [
     { icon: 'ov:bell', title: 'Signed webhooks', text: 'Subscribe with a topic pattern such as media.vod.*. Every delivery is HMAC-signed with its timestamp and retried with backoff under the default at-least-once policy; permanent failures are not retried.' },
     { icon: 'ov:history', title: 'Dead letters and replay', text: 'Deliveries that keep failing — and permanent failures at once — wait in a dead-letter queue. Replay them, or catch a new subscription up from a point in its history.' },
     { icon: 'ov:download', title: 'Pull with a cursor', text: 'Services and apps with the read grant read events in order with an opaque cursor when they would rather pull than receive webhooks.' },
-    { icon: 'ov:live', title: 'Realtime for browsers', text: 'Server-sent events, authorized per topic with a one-use ticket from OpenVibe.Network, and resumable after a reconnect within retention and the public replay window.' },
+    { icon: 'ov:live', title: 'Realtime for browsers', text: 'Server-sent events, authorized per topic. Signed out, public events only within the public replay window; signed in, your own events replay across the full retention. Reconnects take a fresh one-use ticket and resume from the last cursor.' },
     { icon: 'ov:code', title: 'Developer apps', text: 'An app publishes under its own project\'s names and keeps sandbox and production apart: sandbox events never reach production.' },
 ];
 
@@ -377,7 +377,7 @@ ${pickBlock({
             items: [
                 { title: 'Keep the secret', text: 'The subscription\'s secret is shown once, when you create it or rotate it.' },
                 { title: 'Check the signature', text: 'Verify X-OpenVibe-Signature-V2 over the timestamp and the raw body, and refuse anything older than five minutes.' },
-                { title: 'Answer quickly', text: 'Reply 2xx once the event is safely stored; anything else is retried, then dead-lettered.' },
+                { title: 'Answer quickly', text: 'Reply 2xx once the event is safely stored; anything else is retried under the default policy (a permanent failure is dead at once), then dead-lettered.' },
                 { title: 'Expect repeats', text: 'A retry can bring the same event again: keep its event id and handle it once.' },
             ],
         }),
