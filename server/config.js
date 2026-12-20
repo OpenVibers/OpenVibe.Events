@@ -132,16 +132,18 @@ function sourcePrefixes(env) {
         const own = namespaceOf(source);
         const foreign = [...declaredFor(source)];
         for (const p of prefixes) {
-            const ok = typeof p === 'string' && (p.split('.')[0] === own || foreign.some((t) => p === t || p.startsWith(`${t}.`)));
+            const ok = typeof p === 'string' && (p.split('.')[0] === own || foreign.some((t) => p === t || p.startsWith(`${t}.`) || t.startsWith(p)));
             if (!ok) {
                 throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${own}." (or be an event type its Contracts manifest declares)`);
             }
         }
-        // Declared foreign types ride the exact-type grant, never the prefix map: an env entry naming
-        // one exactly would otherwise re-grant it as a prefix. (Sub-prefixes of a declared type remain
-        // prefixes — the operator asked for that namespace slice explicitly.)
-        const kept = prefixes.filter((p) => !foreign.includes(p));
-        map[source] = kept.length ? kept : [`${own}.`];
+        // Declared foreign types ride the exact-type grant, never the prefix map: an env entry equal
+        // to, under, or above a declared type (views.milestone, views.milestone.sub, views.) must not
+        // widen into a prefix grant over the owner's namespace. Foreign-related entries are dropped
+        // from the prefix list (the exact grant still covers the declared type itself); a source left
+        // with no prefixes publishes only its exact declared types. Narrow own-namespace policies
+        // (live.stream.) are untouched.
+        map[source] = prefixes.filter((p) => p.split('.')[0] === own);
     }
     return map;
 }
@@ -243,7 +245,10 @@ function load(env = process.env) {
         pruneIntervalMs: int(env.EVENTS_PRUNE_INTERVAL_MS, 60 * 60 * 1000),
 
         sourcePrefixes: prefixes,
-        sourceExactTypes: Object.fromEntries(Object.keys(prefixes).map((src) => [src, exactTypesFor(src)])),
+        // Exact foreign grants derive from the manifests for every known source, independent of any
+        // explicit prefix policy: an env map that omits a source (or narrows it to exact-only) does
+        // not strip its declared types.
+        sourceExactTypes: Object.fromEntries([...new Set([...DEFAULT_SOURCES, ...Object.keys(prefixes)])].map((src) => [src, exactTypesFor(src)])),
         activitySites: ACTIVITY_SITES,
         sharedPrefixes: sharedPrefixes(env, prefixes),
         maxBatch: 100,

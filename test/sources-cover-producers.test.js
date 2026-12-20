@@ -30,4 +30,19 @@ assert.ok(exactTable.media.includes('views.milestone') && !table.media.includes(
 for (const src of Object.keys(table)) {
     for (const t of exactTable[src] || []) assert.ok(!table[src].some((p) => t.startsWith(p) && p !== `${namespaceOf(src)}.`), `${src}: declared ${t} is not also a prefix grant`);
 }
+{
+    // Explicit source policies: foreign-related entries (the declared type, its descendants, and
+    // ancestors of it) never become prefix grants; narrow own-namespace policies survive; sources
+    // omitted from an explicit map keep their declared exact types.
+    const envMap = (m) => JSON.stringify(m);
+    const narrowed = load({ EVENTS_SOURCE_PREFIXES: envMap({ media: ['media.', 'views.milestone', 'views.milestone.sub.', 'views.'], live: ['live.stream.'] }) });
+    assert.deepStrictEqual(narrowed.sourcePrefixes.media, ['media.'], 'foreign-related env entries dropped from the prefix map');
+    assert.deepStrictEqual(narrowed.sourcePrefixes.live, ['live.stream.'], 'narrow own-namespace policy preserved');
+    assert.ok(narrowed.sourceExactTypes.media.includes('views.milestone'), 'the declared type stands as an exact grant');
+    const omitted = load({ EVENTS_SOURCE_PREFIXES: envMap({ live: ['live.'] }) });
+    assert.strictEqual(omitted.sourcePrefixes.media, undefined, 'an omitted source has no prefixes');
+    assert.ok(omitted.sourceExactTypes.media.includes('views.milestone'), 'an omitted declaration is restored as an exact grant');
+    const exactOnly = load({ EVENTS_SOURCE_PREFIXES: envMap({ media: ['views.milestone'] }) });
+    assert.deepStrictEqual(exactOnly.sourcePrefixes.media, [], 'exact-only source keeps an empty prefix list, not its whole namespace');
+}
 console.log(`sources cover producers: ${producers.length} producers, all allowed`);

@@ -146,6 +146,18 @@ t('ai.activity: internal only, pinned schema, site bound to the authenticated pr
     r = await pub({ payload: { ...payload, site: 'blog' } });
     assert.strictEqual(r.status, 403);
     assert.strictEqual(r.body.code, 'events.activity_site', 'ai may only claim its own site');
+    r = await pub({ version: 2 });
+    assert.strictEqual(r.status, 422);
+    assert.strictEqual(r.body.code, 'events.invalid_activity', 'only envelope version 1 is validated/stored for activity');
+    r = await pub({ subject: { type: 'run', id: 'run_secret' } });
+    assert.strictEqual(r.status, 403);
+    assert.strictEqual(r.body.code, 'events.activity_metadata', 'a run-id subject never rides the rollup feed');
+    r = await pub({ actor: { type: 'user', id: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS' } });
+    assert.strictEqual(r.status, 403);
+    assert.strictEqual(r.body.code, 'events.activity_metadata', 'a person actor never rides the rollup feed');
+    r = await pub({ payload: { ...payload, actor: { type: 'user', id: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS' } } });
+    assert.strictEqual(r.status, 403);
+    assert.strictEqual(r.body.code, 'events.activity_identity', 'activity stays anonymous until erasure covers payload identities');
     // A producer with no declaration in the pinned contracts has no exact grant yet: refused by type.
     const blog = serviceToken('blog', ['events.event.publish']);
     r = await request(h.base, 'POST', '/api/v1/events', {

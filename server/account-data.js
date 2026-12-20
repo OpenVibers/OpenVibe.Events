@@ -39,11 +39,24 @@ function subjectIs(row, subject) {
     return row && row.subject_type === 'user' && row.subject_id === subject;
 }
 
+/** The payload names the person as its actor (a consented identity inside the publisher's record,
+ *  e.g. a pre-enforcement ai.activity row): like the envelope actor, it is theirs to export and
+ *  erase in both tiers, even though publish now keeps activity anonymous. */
+function payloadActorIs(row, subject) {
+    if (!row || !row.payload) return false;
+    let p = null;
+    try { p = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload; } catch { return false; }
+    const a = p && p.actor;
+    return Boolean(a) && a.type === 'user' && a.id === subject;
+}
+
+const PAYLOAD_ACTOR = `(payload::jsonb -> 'actor' ->> 'type' = 'user' AND payload::jsonb -> 'actor' ->> 'id' = $1)`;
+
 /** The events that name the person, in the hot store. */
 async function hotRows(db, subject) {
     return await db.many(
         `SELECT ${ENVELOPE.join(', ')} FROM events
-         WHERE (actor::jsonb ->> 'type' = 'user' AND actor::jsonb ->> 'id' = $1) OR (subject_type = 'user' AND subject_id = $1)
+         WHERE (actor::jsonb ->> 'type' = 'user' AND actor::jsonb ->> 'id' = $1) OR (subject_type = 'user' AND subject_id = $1) OR ${PAYLOAD_ACTOR}
          ORDER BY received_at DESC LIMIT ${ROW_LIMIT}`, [subject]);
 }
 
@@ -52,7 +65,7 @@ async function archivedRows(db, subject) {
     const out = [];
     for (const a of await db.many('SELECT * FROM events_archive WHERE redacted_at IS NULL')) {
         const r = archive.unpack(a);
-        if (actorIs(r, subject) || subjectIs(r, subject)) out.push(r);
+        if (actorIs(r, subject) || subjectIs(r, subject) || payloadActorIs(r, subject)) out.push(r);
     }
     return out;
 }
@@ -83,7 +96,7 @@ async function extraErase(t, subjects, counts) {
     const now = Date.now();
     for (const subject of subjects) {
         const by = `account-deletion:${subject}`;
-        const hot = await t.many('SELECT * FROM events WHERE (actor::jsonb ->> \'type\' = \'user\' AND actor::jsonb ->> \'id\' = $1) OR (subject_type = \'user\' AND subject_id = $1) FOR UPDATE', [subject]);
+        const hot = await t.many(`SELECT * FROM events WHERE (actor::jsonb ->> 'type' = 'user' AND actor::jsonb ->> 'id' = $1) OR (subject_type = 'user' AND subject_id = $1) OR ${PAYLOAD_ACTOR} FOR UPDATE`, [subject]);
         for (const r of hot) {
             const cols = redaction.tombstone(r, { by, at: now });
             await t.exec('UPDATE events SET payload = $1, actor = $2, size_bytes = $3, redacted_at = $4, redacted_by = $5 WHERE id = $6',

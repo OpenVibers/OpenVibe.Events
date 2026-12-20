@@ -20,16 +20,16 @@ let seq = 0;
 const nextSeq = () => ++seq;
 
 /** One event in the hot store. */
-async function insertEvent(db, { id, actor, subjectType, subjectId, payload }) {
+async function insertEvent(db, { id, actor, subjectType, subjectId, payload, eventType = 'chat.message.created', source = 'chat' }) {
     await db.exec(`INSERT INTO events (id, seq, event_type, version, source, actor, subject_type, subject_id, trace_id, priority, visibility, occurred_at, received_at, payload, hops, publisher)
-        VALUES ($1, $2, 'chat.message.created', 1, 'chat', $3, $4, $5, 'trace-1', 'important', 'internal', '2026-10-01T00:00:00.000Z', 1, $6, 1, 'chat')`,
-        [id, nextSeq(), JSON.stringify(actor), subjectType, subjectId, payload]);
+        VALUES ($1, $2, $3, 1, $4, $5, $6, $7, 'trace-1', 'important', 'internal', '2026-10-01T00:00:00.000Z', 1, $8, 1, $4)`,
+        [id, nextSeq(), eventType, source, JSON.stringify(actor), subjectType, subjectId, payload]);
 }
 
 /** One event in the replay tier: the actor and the payload live in the packed body. */
-async function insertArchived(db, { id, actor, subjectType, subjectId, payload }) {
+async function insertArchived(db, { id, actor, subjectType, subjectId, payload, eventType = 'chat.message.created', source = 'chat' }) {
     const row = {
-        id, seq: nextSeq(), event_type: 'chat.message.created', source: 'chat', subject_type: subjectType, subject_id: subjectId,
+        id, seq: nextSeq(), event_type: eventType, source, subject_type: subjectType, subject_id: subjectId,
         visibility: 'internal', project_id: null, env: 'production', received_at: 1, redacted_at: null, redacts: 0,
         version: 1, actor: JSON.stringify(actor), subject_revision: null, trace_id: 'trace-1', priority: 'important',
         occurred_at: '2026-10-01T00:00:00.000Z', payload, hops: 1, publisher: 'chat', request_id: null, size_bytes: 10, redacted_by: null,
@@ -54,22 +54,29 @@ async function insertArchived(db, { id, actor, subjectType, subjectId, payload }
         await insertEvent(d.db, { id: 'evt_01JZ0000000000000000000AAB', actor: { type: 'service', id: 'network' }, subjectType: 'user', subjectId: A, payload: '{"title":"a notification"}' });
         await insertEvent(d.db, { id: 'evt_01JZ0000000000000000000AAC', actor: { type: 'user', id: B }, subjectType: 'chat_message', subjectId: 'cm_2', payload: '{"message":"hi"}' });
         await insertArchived(d.db, { id: 'evt_01JZ0000000000000000000AAD', actor: { type: 'user', id: A }, subjectType: 'chat_message', subjectId: 'cm_3', payload: '{"message":"older"}' });
+        // A consented payload identity (pre-enforcement ai.activity): envelope names only the service,
+        // but payload.actor names Ada — export and erasure must still find it in both tiers.
+        const activityPayload = JSON.stringify({ kind: 'ai_run', site: 'ai', actor: { type: 'user', id: A }, counts: { actions: 1 } });
+        await insertEvent(d.db, { id: 'evt_01JZ0000000000000000000AAE', actor: { type: 'service', id: 'ai' }, subjectType: 'service', subjectId: 'ai', eventType: 'ai.activity', source: 'ai', payload: activityPayload });
+        await insertArchived(d.db, { id: 'evt_01JZ0000000000000000000AAF', actor: { type: 'service', id: 'ai' }, subjectType: 'service', subjectId: 'ai', eventType: 'ai.activity', source: 'ai', payload: activityPayload });
 
         const part = await accountData.exportPart(A);
         const file = part.files.find((f) => f.name === 'events.json');
         assert.ok(file, 'events.json is in the part');
-        assert.deepStrictEqual(file.content.map((e) => e.id).sort(), ['evt_01JZ0000000000000000000AAA', 'evt_01JZ0000000000000000000AAB']);
+        assert.deepStrictEqual(file.content.map((e) => e.id).sort(), ['evt_01JZ0000000000000000000AAA', 'evt_01JZ0000000000000000000AAB', 'evt_01JZ0000000000000000000AAE'], 'the payload-actor activity row is hers to export');
         assert.ok(!JSON.stringify(part).includes('hello'), 'the payload is never exported');
         assert.ok(!JSON.stringify(part).includes('evt_01JZ0000000000000000000AAC'), 'nobody else\'s events');
         const replay = part.files.find((f) => f.name === 'events-replay.json');
         assert.ok(replay, 'the replay tier is in the part');
-        assert.deepStrictEqual(replay.content.map((e) => e.id), ['evt_01JZ0000000000000000000AAD']);
+        assert.deepStrictEqual(replay.content.map((e) => e.id).sort(), ['evt_01JZ0000000000000000000AAD', 'evt_01JZ0000000000000000000AAF'], 'and its replay twin');
 
         const counts = await accountData.erase([A]);
-        assert.strictEqual(counts.erased.events, 2, 'her two events are tombstoned');
-        assert.strictEqual(counts.erased.events_replay, 1, 'her replay event too');
-        const hot = await d.db.many('SELECT id, payload, actor, redacted_at FROM events WHERE id IN ($1, $2, $3) ORDER BY id',
-            ['evt_01JZ0000000000000000000AAA', 'evt_01JZ0000000000000000000AAB', 'evt_01JZ0000000000000000000AAC']);
+        assert.strictEqual(counts.erased.events, 3, 'her events, payload-actor activity included, are tombstoned');
+        assert.strictEqual(counts.erased.events_replay, 2, 'her replay events too');
+        const hot = await d.db.many('SELECT id, payload, actor, redacted_at FROM events WHERE id IN ($1, $2, $3, $4) ORDER BY id',
+            ['evt_01JZ0000000000000000000AAA', 'evt_01JZ0000000000000000000AAB', 'evt_01JZ0000000000000000000AAC', 'evt_01JZ0000000000000000000AAE']);
+        const activityHot = hot.find((e) => e.id === 'evt_01JZ0000000000000000000AAE');
+        assert.ok(activityHot.redacted_at && JSON.parse(activityHot.payload).redacted === true, 'the payload-identity activity row is tombstoned');
         const ada = hot.find((e) => e.id === 'evt_01JZ0000000000000000000AAA');
         assert.ok(ada.redacted_at, 'her event is a tombstone');
         assert.strictEqual(JSON.parse(ada.payload).redacted, true, 'the payload is gone');
