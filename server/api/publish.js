@@ -99,9 +99,28 @@ function publishRouter({ config, store, auth, worker, realtime, limits, fabric =
         if (!prefixes) return { status: 403, code: 'events.unknown_source', detail: `source "${env.source}" may not publish events` };
         // A source owns its own namespace; a network-wide prefix (server/config sharedPrefixes, e.g.
         // provider.* for storage provider telemetry) may be published by any first-party service.
+        // A declared foreign type (Contracts manifest) is granted as that EXACT type only — prefix
+        // matching is reserved for namespaces, so a declaration never opens the owner's whole space.
         const allowed = [...prefixes, ...(config.sharedPrefixes || [])];
-        if (!allowed.some(p => env.event_type.startsWith(p))) {
+        const exact = (config.sourceExactTypes || {})[env.source] || [];
+        if (!allowed.some(p => env.event_type.startsWith(p)) && !exact.includes(env.event_type)) {
             return { status: 403, code: 'events.type_not_allowed', detail: `${env.source} may publish ${allowed.map(p => `${p}*`).join(', ')} only, not ${env.event_type}` };
+        }
+        // ai.activity is the shared rollup feed, enforced before any grant is relied on: raw events
+        // are internal only, must match the pinned ai.activity@1 payload, and the claimed site must
+        // be the authenticated producer's own site (config.activitySites).
+        if (env.event_type === 'ai.activity') {
+            if (env.visibility !== 'internal') {
+                return { status: 403, code: 'events.activity_visibility', detail: 'ai.activity raw events are internal only' };
+            }
+            const av = validate('ai.activity@1', env.payload);
+            if (!av.valid) {
+                return { status: 422, code: 'events.invalid_activity', detail: 'payload does not match ai.activity@1', errors: av.errors };
+            }
+            const site = (config.activitySites || {})[env.source];
+            if (!site || env.payload.site !== site) {
+                return { status: 403, code: 'events.activity_site', detail: `${env.source} may not publish ai.activity for site "${env.payload && env.payload.site}"` };
+            }
         }
         if (env.event_type === USERNAME_CHANGE || env.event_type === 'network.user.updated') {
             if (principal.service !== 'network' || env.visibility !== 'internal') {

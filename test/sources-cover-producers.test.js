@@ -13,14 +13,21 @@ const producers = manifests.filter((m) => (m.eventsProduced || []).length).map((
 const missing = producers.filter((id) => !DEFAULT_SOURCES.includes(id));
 assert.deepStrictEqual(missing, [], `producers that may not publish: ${missing.join(', ')}`);
 // A shared prefix (provider.*, share.*, agent.*, agents.*) belongs to the network, not to one service, so a producer may use it.
-// A producer may also publish into any namespace its Contracts manifest declares (media -> views.milestone -> views.*).
+// A producer may also publish the exact foreign types its Contracts manifest declares (media -> views.milestone):
+// exact match only, never the foreign namespace as a prefix.
 const shared = DEFAULT_SHARED_PREFIXES.map((p) => p.slice(0, -1));
-const table = load({}).sourcePrefixes;
+const loaded = load({});
+const table = loaded.sourcePrefixes;
+const exactTable = loaded.sourceExactTypes || {};
 const outside = manifests.flatMap((m) => {
     const id = m.id || m.service;
     const allowed = table[id] || [`${namespaceOf(id)}.`];
-    return (m.eventsProduced || []).filter((t) => id !== 'events' && !allowed.some((p) => String(t).startsWith(p)) && !shared.includes(String(t).split('.')[0])).map((t) => `${id}: ${t}`);
+    const exact = exactTable[id] || [];
+    return (m.eventsProduced || []).filter((t) => id !== 'events' && !allowed.some((p) => String(t).startsWith(p)) && !exact.includes(String(t)) && !shared.includes(String(t).split('.')[0])).map((t) => `${id}: ${t}`);
 });
-assert.deepStrictEqual(outside, [], 'every produced event type is covered by its producer\'s sources-table prefixes');
-assert.ok(table.media.includes('views.milestone') && !table.media.includes('views.'), 'media may publish its declared views.milestone, not the whole views namespace');
+assert.deepStrictEqual(outside, [], 'every produced event type is covered by its producer\'s prefixes or exact foreign grants');
+assert.ok(exactTable.media.includes('views.milestone') && !table.media.includes('views.milestone') && !table.media.includes('views.'), 'media may publish its declared views.milestone exactly, not the whole views namespace');
+for (const src of Object.keys(table)) {
+    for (const t of exactTable[src] || []) assert.ok(!table[src].some((p) => t.startsWith(p) && p !== `${namespaceOf(src)}.`), `${src}: declared ${t} is not also a prefix grant`);
+}
 console.log(`sources cover producers: ${producers.length} producers, all allowed`);

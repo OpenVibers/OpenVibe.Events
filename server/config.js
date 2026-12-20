@@ -43,8 +43,13 @@ function declaredForeignTypes() {
 }
 const DECLARED_FOREIGN_TYPES = declaredForeignTypes();
 const declaredFor = (source) => DECLARED_FOREIGN_TYPES.get(source) || new Set();
-// The producer's own namespace is a prefix; a declared foreign type is allowed as that exact type, never its namespace.
-const prefixesFor = (source) => [...new Set([`${namespaceOf(source)}.`, ...declaredFor(source)])];
+// The producer's own namespace is a prefix; a declared foreign type is allowed as that EXACT type
+// only (sourceExactTypes at publish), never as a prefix into its owner's namespace.
+const prefixesFor = (source) => [`${namespaceOf(source)}.`];
+const exactTypesFor = (source) => [...declaredFor(source)];
+// ai.activity is the shared first-party rollup feed (plan-ai-activity-1217): the site each
+// producer may claim is bound to its authenticated source at publish (server/api/publish.js).
+const ACTIVITY_SITES = { ai: 'ai', blog: 'blog', bot: 'bot', codes: 'codes', live: 'live', media: 'media', 'media-hub': 'media' };
 const DEFAULT_SOURCES = ['live', 'media', 'network', 'community', 'chat', 'openre', 'billing', 'tips',
     'vip', 'ai', 'games', 'tools', 'codes', 'host', 'sources', 'search',
     // Publication products (Waves 16-19): each publishes <product>.<type>.<action> via openvibe-publishing.
@@ -132,6 +137,11 @@ function sourcePrefixes(env) {
                 throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${own}." (or be an event type its Contracts manifest declares)`);
             }
         }
+        // Declared foreign types ride the exact-type grant, never the prefix map: an env entry naming
+        // one exactly would otherwise re-grant it as a prefix. (Sub-prefixes of a declared type remain
+        // prefixes — the operator asked for that namespace slice explicitly.)
+        const kept = prefixes.filter((p) => !foreign.includes(p));
+        map[source] = kept.length ? kept : [`${own}.`];
     }
     return map;
 }
@@ -233,6 +243,8 @@ function load(env = process.env) {
         pruneIntervalMs: int(env.EVENTS_PRUNE_INTERVAL_MS, 60 * 60 * 1000),
 
         sourcePrefixes: prefixes,
+        sourceExactTypes: Object.fromEntries(Object.keys(prefixes).map((src) => [src, exactTypesFor(src)])),
+        activitySites: ACTIVITY_SITES,
         sharedPrefixes: sharedPrefixes(env, prefixes),
         maxBatch: 100,
         maxPayloadBytes: int(env.EVENTS_MAX_PAYLOAD_BYTES, 64 * 1024),

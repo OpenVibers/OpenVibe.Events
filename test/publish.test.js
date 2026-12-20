@@ -115,6 +115,47 @@ t('any first-party service may publish the network-wide provider.* namespace', a
     assert.strictEqual(r3.body.code, 'events.type_not_allowed');
 });
 
+t('a declared foreign type is granted exactly, never as a prefix', async () => {
+    const media = serviceToken('media', ['events.event.publish']);
+    // Media's manifest declares views.milestone: that exact type passes...
+    let r = await request(h.base, 'POST', '/api/v1/events', { token: media, body: envelope('media', { event_type: 'views.milestone' }) });
+    assert.strictEqual(r.status, 201, r.text);
+    // ...but nothing under it, and nothing else in views.*: the grant is the type, not the namespace.
+    for (const event_type of ['views.milestone.sibling', 'views.other']) {
+        r = await request(h.base, 'POST', '/api/v1/events', { token: media, body: envelope('media', { event_type }) });
+        assert.strictEqual(r.status, 403, event_type);
+        assert.strictEqual(r.body.code, 'events.type_not_allowed', event_type);
+    }
+});
+
+t('ai.activity: internal only, pinned schema, site bound to the authenticated producer', async () => {
+    const ai = serviceToken('ai', ['events.event.publish']);
+    const payload = { kind: 'ai_run', site: 'ai', at: '2026-12-20T10:00:00.000Z', counts: { actions: 1 }, actor: null };
+    const pub = (over, tok = ai) => request(h.base, 'POST', '/api/v1/events', {
+        token: tok,
+        body: envelope('ai', { event_type: 'ai.activity', visibility: 'internal', subject: { type: 'service', id: 'ai' }, payload, ...over }),
+    });
+    let r = await pub({});
+    assert.strictEqual(r.status, 201, r.text);
+    r = await pub({ visibility: 'public' });
+    assert.strictEqual(r.status, 403);
+    assert.strictEqual(r.body.code, 'events.activity_visibility');
+    r = await pub({ payload: { kind: 'nope', site: 'ai' } });
+    assert.strictEqual(r.status, 422);
+    assert.strictEqual(r.body.code, 'events.invalid_activity');
+    r = await pub({ payload: { ...payload, site: 'blog' } });
+    assert.strictEqual(r.status, 403);
+    assert.strictEqual(r.body.code, 'events.activity_site', 'ai may only claim its own site');
+    // A producer with no declaration in the pinned contracts has no exact grant yet: refused by type.
+    const blog = serviceToken('blog', ['events.event.publish']);
+    r = await request(h.base, 'POST', '/api/v1/events', {
+        token: blog,
+        body: envelope('blog', { event_type: 'ai.activity', visibility: 'internal', subject: { type: 'service', id: 'blog' }, payload: { ...payload, site: 'blog' } }),
+    });
+    assert.strictEqual(r.status, 403);
+    assert.strictEqual(r.body.code, 'events.type_not_allowed', 'undeclared foreign types stay refused until the contracts pin lands');
+});
+
 t('a bot service principal publishes bot.* only', async () => {
     const bot = serviceToken('bot', ['events.event.publish']);
     let r = await request(h.base, 'POST', '/api/v1/events', { token: bot, body: envelope('bot', { event_type: 'bot.robot.online' }) });
