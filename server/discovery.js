@@ -50,7 +50,7 @@ function catalog({ siteUrl, apiUrl }) {
     const home = seo.absolute('/', siteUrl);
     return [
         { title: 'Start here', links: [
-            { title: 'OpenVibe.Events home', url: home, text: DESCRIPTION },
+            { title: 'OpenVibe.Events: durable events, signed webhooks and replay', url: home, text: DESCRIPTION },
             { title: 'What shipped', url: seo.absolute('/updates', siteUrl), note: 'every change deployed, newest first', text: 'The update log of OpenVibe.Events: every change deployed to the service, newest first, each a commit from the OpenVibers repositories linked to the change itself (the network\'s shared log; the whole network\'s is at https://openvibe.network/updates).' },
             { title: 'Guide', url: GUIDE, note: 'the README: publishing, subscriptions, developer apps and realtime', text: details({ siteUrl, apiUrl }) },
             { title: 'Source code', url: SOURCE, text: 'The OpenVibe.Events source on GitHub: the durable event store, the publish, read and subscription API, the delivery worker, the retention tiers and the realtime gateway.' },
