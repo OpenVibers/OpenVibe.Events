@@ -99,6 +99,14 @@ t('crawl: no GET, refusal or error carries a secret, a token or the key', async 
         `topics=live.*,network.notification.*&last_event_id=${await cursorAt(w.h, 0)}`, 'debug=1&include=secret'];
     const paths = crawler.pathsFor(w.routes, values, { method: 'get', queries, extra: ['/nope', '/api/nope', '/.env', '/data/pglite/PG_VERSION', '/package.json', '/api/v1/subscriptions/../../package.json'] });
     const gets = await crawler.crawl(w.base, paths, people, needlesFor);
+        // The matrix is counted, not assumed: every path was asked as every person, and every request
+        // got an answer that could be read.
+        const matrix = paths.length * Object.keys(people).length;
+        assert.strictEqual(gets.asked, matrix, `every path was asked as every person (${gets.asked} of ${matrix})`);
+        assert.strictEqual(gets.answered, matrix, `every request got a response (${gets.answered} of ${matrix})`);
+        assert.deepStrictEqual(gets.missed, [], `every request reached the app: ${gets.missed.join(", ")}`);
+        process.stdout.write(`  ${matrix} requests: ${paths.length} paths as ${Object.keys(people).length} people
+`);
     const found = [...gets.found];
     assert.ok(gets.answered === paths.length * Object.keys(people).length, 'every request answered');
     assert.ok((gets.statuses['2xx'] || 0) > 150, `real answers, not only refusals (${JSON.stringify(gets.statuses)})`);
@@ -112,8 +120,21 @@ t('crawl: no GET, refusal or error carries a secret, a token or the key', async 
     for (const m of ['post', 'put', 'patch', 'delete']) {
         const list = crawler.pathsFor(w.routes, values, { method: m });
         if (!list.length) continue;
-        found.push(...(await crawler.crawl(w.base, list, people, needlesFor, { method: m.toUpperCase(), body: '{"broken": ' })).found);
-        found.push(...(await crawler.crawl(w.base, list, { anonymous: {}, appB: people.appB }, needlesFor, { method: m.toUpperCase(), body: '{}' })).found);
+        // The write half is a path to the same outcome: every write route and path, as every person,
+        // with a broken body. Every one of them must have reached the app.
+        const wrBroken = await crawler.crawl(w.base, list, people, needlesFor, { method: m.toUpperCase(), body: '{"broken": ' });
+        const wMatrix = list.length * Object.keys(people).length;
+        assert.strictEqual(wrBroken.asked, wMatrix, `every write path was asked as every person (${wrBroken.asked} of ${wMatrix})`);
+        assert.strictEqual(wrBroken.answered, wMatrix, `every write request got a response (${wrBroken.answered} of ${wMatrix})`);
+        assert.deepStrictEqual(wrBroken.missed, [], `every write request reached the app: ${wrBroken.missed.join(", ")}`);
+        found.push(...wrBroken.found);
+        process.stdout.write(`  ${wrBroken.asked} write requests: ${list.length} write routes and paths as ${Object.keys(people).length} people\n`);
+        const wrEmpty = await crawler.crawl(w.base, list, { anonymous: {}, appB: people.appB }, needlesFor, { method: m.toUpperCase(), body: '{}' });
+        const eMatrix = list.length * 2;
+        assert.strictEqual(wrEmpty.asked, eMatrix, `every write path was asked as every caller (${wrEmpty.asked} of ${eMatrix})`);
+        assert.strictEqual(wrEmpty.answered, eMatrix, `every write request got a response (${wrEmpty.answered} of ${eMatrix})`);
+        assert.deepStrictEqual(wrEmpty.missed, [], `every write request reached the app: ${wrEmpty.missed.join(", ")}`);
+        found.push(...wrEmpty.found);
     }
     // Wrong tokens of every kind.
     const now = Math.floor(Date.now() / 1000);

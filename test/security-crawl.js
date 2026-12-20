@@ -125,14 +125,17 @@ async function crawl(base, paths, people, needlesFor, { method = 'GET', body, co
     const statuses = {};
     const byPath = {};
     let answered = 0;
+    let asked = 0;
+    const missed = [];
     for (const [who, headers] of Object.entries(people)) {
         const needles = needlesFor(who);
         const queue = [...paths];
         await Promise.all(Array.from({ length: concurrency }, async () => {
             while (queue.length) {
                 const p = queue.shift();
+                asked++;
                 let r;
-                try { r = await hit(base, method, p, { headers, body }); } catch { r = { status: 0, text: '', headers: {} }; }
+                try { r = await hit(base, method, p, { headers, body }); } catch { r = { status: 0, text: '', headers: {} }; missed.push(who + ' ' + method + ' ' + p); }
                 if (r.status) answered++;
                 const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
                 statuses[cls] = (statuses[cls] || 0) + 1;
@@ -141,7 +144,7 @@ async function crawl(base, paths, people, needlesFor, { method = 'GET', body, co
             }
         }));
     }
-    return { found, answered, statuses, byPath };
+    return { found, answered, asked, missed, statuses, byPath };
 }
 
 module.exports = { mountPath, listRoutes, expand, pathsFor, forms, leaks, hit, crawl };
