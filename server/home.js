@@ -28,7 +28,7 @@ const NETWORK_URL = 'https://openvibe.network';
 const SOURCE = 'https://github.com/OpenVibers/OpenVibe.Events';
 // The site's own places, the same on every page. The guide lives on GitHub, so its row is named for where it goes.
 const NAV_LINKS = [{ label: 'Events', href: '/' }, { label: 'GitHub', href: `${SOURCE}#readme` }];
-const DESCRIPTION = 'An event bus and webhook delivery service: publish events once and every subscriber gets them signed, '
+const DESCRIPTION = 'An event bus and webhook delivery service: publish once and every subscriber gets it signed, '
     + 'retried and replayable — by webhook, pull or realtime stream.';
 
 /**

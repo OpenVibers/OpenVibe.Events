@@ -46,9 +46,13 @@ function get(server, path) {
     await check('the description leads with the searched event-bus words everywhere it is carried', async () => {
         assert.ok(DESCRIPTION.startsWith('An event bus and webhook delivery service'), DESCRIPTION.slice(0, 80));
         const html = String(renderHome({ siteUrl: 'https://openvibe.events', apiUrl: 'https://openvibe.events', stats: null }));
-        const desc = metaOf(html, 'description');
-        assert.ok(desc.startsWith('An event bus and webhook delivery service'), desc);
-        assert.ok(desc.length <= 160, `home description too long (${desc.length})`);
+        // One complete description under the cap, identical in every served copy (no clipped tail anywhere).
+        assert.ok(DESCRIPTION.length <= 160, `DESCRIPTION exceeds the meta cap (${DESCRIPTION.length})`);
+        assert.strictEqual(metaOf(html, 'description'), DESCRIPTION);
+        assert.strictEqual(metaOf(html, 'og:description'), DESCRIPTION);
+        assert.strictEqual(metaOf(html, 'twitter:description'), DESCRIPTION);
+        const jsonLdDesc = (html.match(/"description":"((?:[^"\\]|\\.)*)"/) || [])[1];
+        assert.ok(jsonLdDesc && JSON.parse(`"${jsonLdDesc}"`) === DESCRIPTION, `JSON-LD description equals the meta description: ${jsonLdDesc}`);
 
         const app = express();
         app.use(createDiscoveryRoutes({ config: { siteUrl: 'https://openvibe.events', apiUrl: 'https://openvibe.events', baseUrl: 'https://openvibe.events' } }));
@@ -61,6 +65,8 @@ function get(server, path) {
             const full = await get(server, '/llms-full.txt');
             assert.strictEqual(full.status, 200);
             assert.ok(full.body.includes('OpenVibe.Events: durable events, signed webhooks and replay'), 'llms-full home title matches the served HTML title');
+            assert.ok(full.body.includes(DESCRIPTION), 'llms-full carries the complete description');
+            assert.ok(llms.body.includes('realtime stream.'), 'llms summary keeps the full final word');
             assert.ok(!full.body.includes('OpenVibe.Events home\n'), 'no bare home label remains in llms-full');
         } finally { server.close(); }
     });
