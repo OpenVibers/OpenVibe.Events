@@ -109,7 +109,8 @@ async function hit(base, method, p, { headers = {}, body, streamMs = 250, timeou
     const ac = new AbortController();
     const h = { ...headers };
     let b;
-    if (body !== undefined) { if (typeof body === 'string') b = body; else b = JSON.stringify(body); h['content-type'] = h['content-type'] || 'application/json'; }
+    const payload = typeof body === 'function' ? body(p) : body;   // a body per path, when the caller wants one
+    if (payload !== undefined) { if (typeof payload === 'string') b = payload; else b = JSON.stringify(payload); h['content-type'] = h['content-type'] || 'application/json'; }
     let timedOut = false;
     let sampled = false;
     const deadline = setTimeout(() => { timedOut = true; ac.abort(); }, timeoutMs);
@@ -130,7 +131,9 @@ async function hit(base, method, p, { headers = {}, body, streamMs = 250, timeou
             try {
                 for (;;) { const { done, value } = await reader.read(); if (done) break; text += dec.decode(value, { stream: true }); }
             } catch {
-                how = sampled ? 'sampled' : 'unreadable';
+                // A stream we cut on purpose is a sample; one that broke is unreadable; one that ran out of
+                // time is a timeout. The three are not the same thing, and the crawler says which it was.
+                how = sampled ? 'sampled' : (timedOut ? 'timeout' : 'unreadable');
             } finally {
                 clearTimeout(stop);
             }
@@ -141,7 +144,17 @@ async function hit(base, method, p, { headers = {}, body, streamMs = 250, timeou
         how = timedOut ? 'timeout' : 'unreadable';
     }
     clearTimeout(deadline);
-    return { status: res.status, headers: res.headers, text, how };
+    const location = res.headers.get('location');
+    // A stream we cut that carried nothing: there was nothing to sample, so there was no answer.
+    if (how === 'sampled' && !text) how = 'unreadable';
+    // A success that announces a body and carries none: the body never came. A route that answers with its
+    // status only (the release metrics collector) announces no body, so its answer stands; a status that says
+    // there is no body (204, 304) is the route's own answer; a refusal with no body is the route's own refusal.
+    if (how === 'read' && !text && res.status >= 200 && res.status < 300 && res.status !== 204 && res.status !== 304
+        && res.headers.get('content-type')) how = 'unreadable';
+    // A redirect that does not say where it points: the crawler cannot follow it, so it is not an answer.
+    if (how === 'read' && res.status >= 300 && res.status < 400 && !location) how = 'unreadable';
+    return { status: res.status, headers: res.headers, text, how, location: location || null };
 }
 
 /**
@@ -160,11 +173,13 @@ const CRAWL_CONCURRENCY = 8;
  * answer: it is listed as missed. `codes` carries the problem code of every refusal, so the caller
  * of the crawler can tell the common parser's refusal from a route's own one.
  */
-async function crawl(base, paths, people, needlesFor, { method = 'GET', body, concurrency = CRAWL_CONCURRENCY, streamMs = 250, timeoutMs = 15000 } = {}) {
+async function crawl(base, paths, people, needlesFor, { method = 'GET', body, headers: extra = {}, concurrency = CRAWL_CONCURRENCY, streamMs = 250, timeoutMs = 15000 } = {}) {
     const found = [];
     const statuses = {};
     const byPath = {};
     const codes = {};
+    const redirects = {};          // every redirect and where it points: the sweep checks the target
+    const howByPath = {};          // how every answer came: read, sampled, unreadable, timeout or refused
     let answered = 0;
     let asked = 0;
     const missed = [];
@@ -176,10 +191,12 @@ async function crawl(base, paths, people, needlesFor, { method = 'GET', body, co
                 const p = queue.shift();
                 asked++;
                 let r;
-                try { r = await hit(base, method, p, { headers, body, streamMs, timeoutMs }); } catch { r = { status: 0, text: '', headers: {}, how: 'refused' }; }
+                try { r = await hit(base, method, p, { headers: { ...headers, ...extra }, body, streamMs, timeoutMs }); } catch { r = { status: 0, text: '', headers: {}, how: 'refused', location: null }; }
                 const key = `${who} ${method} ${p}`;
                 if (r.how === 'read' || r.how === 'sampled') answered++;
                 else missed.push(key);
+                howByPath[key] = r.how;
+                if (r.location) redirects[key] = r.location;
                 const cls = r.status ? `${String(r.status)[0]}xx` : 'none';
                 statuses[cls] = (statuses[cls] || 0) + 1;
                 byPath[key] = r.status;
@@ -192,7 +209,7 @@ async function crawl(base, paths, people, needlesFor, { method = 'GET', body, co
             }
         }));
     }
-    return { found, answered, asked, missed, statuses, byPath, codes };
+    return { found, answered, asked, missed, statuses, byPath, codes, redirects, howByPath };
 }
 
 module.exports = { CRAWL_CONCURRENCY, mountPath, listRoutes, expand, pathsFor, forms, leaks, hit, crawl };

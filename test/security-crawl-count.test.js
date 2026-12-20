@@ -38,6 +38,13 @@ async function startServer() {
             return;
         }
         if (p === '/redirect') { res.writeHead(308, { location: '/ok' }); res.end('moved'); return; }
+        if (p === '/redirect-nowhere') { res.writeHead(302, { 'content-type': 'text/plain' }); res.end('moved'); return; }
+        if (p === '/headers-only') { res.writeHead(200, { 'content-type': 'text/plain' }); res.end(); return; }
+        if (p === '/no-content') { res.writeHead(204); res.end(); return; }
+        if (p === '/status-only') { res.writeHead(200); res.end(); return; }   // the release metrics collector's own answer
+        if (p === '/empty-stream') { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(); return; }
+        if (p === '/hang-stream') { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.flushHeaders(); return; }
+        if (p === '/quiet-stream') { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.flushHeaders(); return; }   // headers only, no event
         if (p === '/hang') return;                        // it never answers
         res.writeHead(404, { 'content-type': 'text/plain' }); res.end('no');
     });
@@ -68,11 +75,13 @@ t('only an answer that was read is coverage', async () => {
     const server = await startServer();
     const base = `http://127.0.0.1:${server.address().port}`;
     try {
-        const paths = ['/ok', '/open-stream', '/unreadable', '/redirect'];
+        const paths = ['/ok', '/open-stream', '/unreadable', '/redirect', '/headers-only', '/empty-stream', '/redirect-nowhere'];
         const r = await crawler.crawl(base, paths, { anonymous: {} }, () => ({}), { streamMs: 300, timeoutMs: 5000 });
         assert.equal(r.asked, paths.length, 'every path was asked');
         assert.equal(r.answered, 3, 'the ordinary answer, the stream we cut and the redirect were read');
-        assert.deepStrictEqual(r.missed, ['anonymous GET /unreadable'], 'the reader failure is missed');
+        assert.deepStrictEqual([...r.missed].sort(), ['anonymous GET /unreadable', 'anonymous GET /headers-only', 'anonymous GET /empty-stream', 'anonymous GET /redirect-nowhere'].sort(),
+            'every answer that could not be read is missed');
+        assert.equal(r.redirects['anonymous GET /redirect'], '/ok', 'the crawler saw where the redirect points');
         assert.equal(r.byPath['anonymous GET /ok'], 200);
         assert.equal(r.byPath['anonymous GET /redirect'], 308, 'the redirect is an answer');
         // The answer that never comes: asked, never answered, listed as missed.
@@ -80,6 +89,29 @@ t('only an answer that was read is coverage', async () => {
         assert.equal(late.asked, 1, 'the request was asked');
         assert.equal(late.answered, 0, 'nothing came back in time');
         assert.deepStrictEqual(late.missed, ['anonymous GET /hang'], 'it is listed as missed');
+    } finally {
+        await stopServer(server);
+    }
+});
+
+t('an answer the crawler cannot read is not an answer', async () => {
+    const server = await startServer();
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+        const headersOnly = await crawler.hit(base, 'GET', '/headers-only');
+        assert.equal(headersOnly.how, 'unreadable', 'headers only: there was no body to read');
+        const noContent = await crawler.hit(base, 'GET', '/no-content');
+        assert.equal(noContent.how, 'read', 'a 204 says there is no body to read');
+        const statusOnly = await crawler.hit(base, 'GET', '/status-only');
+        assert.equal(statusOnly.how, 'read', 'a route that answers with its status only announces no body');
+        const emptyStream = await crawler.hit(base, 'GET', '/empty-stream');
+        assert.equal(emptyStream.how, 'unreadable', 'an empty stream is not a sampled one');
+        const noTarget = await crawler.hit(base, 'GET', '/redirect-nowhere');
+        assert.equal(noTarget.how, 'unreadable', 'a redirect without a location cannot be followed');
+        const slow = await crawler.hit(base, 'GET', '/hang-stream', { streamMs: 5000, timeoutMs: 300 });
+        assert.equal(slow.how, 'timeout', 'a stream that runs out of time is a timeout, not a sample');
+        const quiet = await crawler.hit(base, 'GET', '/quiet-stream', { streamMs: 300 });
+        assert.equal(quiet.how, 'unreadable', 'a stream with headers only carried nothing, so there was nothing to sample');
     } finally {
         await stopServer(server);
     }

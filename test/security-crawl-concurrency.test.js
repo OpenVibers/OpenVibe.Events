@@ -19,7 +19,9 @@ const crawler = require('./security-crawl');
         if (state.inFlight > state.most) state.most = state.inFlight;
         await new Promise((r) => setTimeout(r, 2));
         state.inFlight--;
-        return { status: 200, headers: { get: () => 'application/json' }, text: async () => '' };
+        // A real answer carries a body: a 200 with nothing in it is headers only, and the crawler says so
+        // instead of counting it as an answer.
+        return { status: 200, headers: { get: () => 'application/json' }, text: async () => '{"ok":true}' };
     };
     try {
         const paths = Array.from({ length: crawler.CRAWL_CONCURRENCY * 3 }, (_, i) => '/api/v1/thing/' + i);

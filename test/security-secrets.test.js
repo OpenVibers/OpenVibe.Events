@@ -30,6 +30,14 @@ let w;
 let gets;
 let people;
 const needles = {};
+const found = [];        // every leak the crawl found, over the whole suite
+// What each caller must never see: the planted secrets, and the other callers' own tokens.
+const tokenOf = (h) => String((h && h.authorization) || (h && h.cookie) || '').replace(/^Bearer |^ov_token=/, '');
+const needlesFor = (who) => {
+    const n = { ...needles };
+    for (const [other, h] of Object.entries(people)) if (other !== who && tokenOf(h)) n[`${other}'s token`] = tokenOf(h);
+    return n;
+};
 // Secrets Events does read from its environment, each planted in the world below as a sentinel the crawl looks for.
 const PLANTED = {
     OV_OAUTH_CLIENT_SECRET: `ovsecret-events-client-${crypto.randomBytes(12).toString('hex')}`,
@@ -105,15 +113,10 @@ t('crawl: no GET, refusal or error carries a secret, a token or the key', async 
         appA2: { authorization: `Bearer ${w.tok.appA2}` },
         appB: { authorization: `Bearer ${w.tok.appB}` },
     };
-    const tokenOf = (h) => String(h.authorization || h.cookie || '').replace(/^Bearer |^ov_token=/, '');
-    const needlesFor = (who) => {
-        const n = { ...needles };
-        for (const [other, h] of Object.entries(people)) if (other !== who && tokenOf(h)) n[`${other}'s token`] = tokenOf(h);
-        return n;
-    };
     const values = (name) => ({ id: [subs.live.id, subs.media.id, subs.appA.id, subs.appB.id, ev.public, ev.internal, ev.appA, 'sub_00000000000000000000000000', 'x', '..%2f'] }[name] || ['x']);
+    const cursor = await cursorAt(w.h, 0);
     const queries = ['topic=*', 'topic=live.*', `topic=app.${ids.keyA}.*`, `topic=app.${ids.keyB}.*,live.*`, 'status=dead', `subscription_id=${subs.appB.id}`, 'limit=1000',
-        `topics=live.*,network.notification.*&last_event_id=${await cursorAt(w.h, 0)}`, 'debug=1&include=secret'];
+        `topics=live.*,network.notification.*&last_event_id=${cursor}`, 'debug=1&include=secret'];
     const paths = crawler.pathsFor(w.routes, values, { method: 'get', queries, extra: ['/nope', '/api/nope', '/.env', '/data/pglite/PG_VERSION', '/package.json', '/api/v1/subscriptions/../../package.json', ...NAMED_PATHS, NEGOTIATED] });
     gets = await crawler.crawl(w.base, paths, people, needlesFor);
         // The matrix is counted, not assumed: every path was asked as every person, and every request
@@ -124,7 +127,7 @@ t('crawl: no GET, refusal or error carries a secret, a token or the key', async 
         assert.deepStrictEqual(gets.missed, [], `every request reached the app: ${gets.missed.join(", ")}`);
         process.stdout.write(`  ${matrix} requests: ${paths.length} paths as ${Object.keys(people).length} people
 `);
-    const found = [...gets.found];
+    found.push(...gets.found);
     assert.ok(gets.answered === paths.length * Object.keys(people).length, 'every request answered');
     assert.ok((gets.statuses['2xx'] || 0) > 150, `real answers, not only refusals (${JSON.stringify(gets.statuses)})`);
     const st = (who, p) => gets.byPath[`${who} GET ${p}`];
@@ -133,6 +136,28 @@ t('crawl: no GET, refusal or error carries a secret, a token or the key', async 
     assert.strictEqual(st('ops', '/api/v1/deliveries'), 200);
     assert.strictEqual(st('anonymous', '/api/v1/subscriptions'), 401);
 
+    // The body each write route wants, so a refusal is the route's own check and not the shape of the body:
+    // a subscription wants a topic pattern and an endpoint, a checkpoint wants a topic and a cursor.
+    const validBody = (p) => {
+        if (p === '/api/v1/subscriptions') return { topic_pattern: `app.${ids.keyB}.crawl`, endpoint: 'https://hooks-b.example.com/crawl' };
+        if (p === '/api/v1/checkpoints') return { topic: 'live.*', cursor };
+        return {};
+    };
+    // The routes whose body the crawl knows: on them a refusal is the route's own authorization, never the
+    // shape of the body.
+    const shaped = (p) => p === '/api/v1/checkpoints' || p.startsWith('/api/v1/subscriptions');
+    // Who may write what: app B has every cap and owns one of the subscriptions, the reader may write a
+    // checkpoint. Everyone else is refused by the route's own check.
+    const mayWrite = (who, p, method) => {
+        if (who === 'appB') {
+            if (p === '/api/v1/subscriptions') return method === 'POST';
+            if (p.startsWith('/api/v1/subscriptions/')) return p.includes(subs.appB.id);
+            if (p === '/api/v1/checkpoints') return true;
+            return false;
+        }
+        if (who === 'reader') return p === '/api/v1/checkpoints';
+        return false;
+    };
     // Error paths: every write route, malformed from everyone (the common parser refuses it before the
     // route runs) and a body of valid JSON from a few callers (the route's own check answers that one).
     for (const m of ['post', 'put', 'patch', 'delete']) {
@@ -143,7 +168,7 @@ t('crawl: no GET, refusal or error carries a secret, a token or the key', async 
         const wrBroken = await crawler.crawl(w.base, list, people, needlesFor, { method: m.toUpperCase(), body: '{"broken": ' });
         const wMatrix = list.length * Object.keys(people).length;
         assert.strictEqual(wrBroken.asked, wMatrix, `every write path was asked as every person (${wrBroken.asked} of ${wMatrix})`);
-        assert.strictEqual(wrBroken.answered, wMatrix, `every write request got a response (${wrBroken.answered} of ${wMatrix})`);
+        assert.strictEqual(wrBroken.answered, wMatrix, `every write request got a response (${wrBroken.answered} of ${wMatrix}); missed: ${wrBroken.missed.join(", ")}`);
         assert.deepStrictEqual(wrBroken.missed, [], `every write request reached the app: ${wrBroken.missed.join(", ")}`);
         // The malformed body is the common parser's case: where the parser sits, it answers before the
         // route runs, so the route's own authorization is never reached.
@@ -157,23 +182,48 @@ t('crawl: no GET, refusal or error carries a secret, a token or the key', async 
         }
         found.push(...wrBroken.found);
         process.stdout.write(`  ${wrBroken.asked} write requests: ${list.length} write routes and paths as ${Object.keys(people).length} people\n`);
-        // A body of valid JSON reaches the route's own check: the parser cannot refuse it.
+        // A body shaped the way the route wants reaches the route's own check: the parser cannot refuse it
+        // and the shape cannot either, so every refusal left is the route's own authorization.
         const callers = { anonymous: {}, appB: people.appB, reader: people.reader };
-        const wrValid = await crawler.crawl(w.base, list, callers, needlesFor, { method: m.toUpperCase(), body: '{}' });
+        const wrValid = await crawler.crawl(w.base, list, callers, needlesFor, { method: m.toUpperCase(), body: (p) => JSON.stringify(validBody(p)) });
         const vMatrix = list.length * Object.keys(callers).length;
         assert.strictEqual(wrValid.asked, vMatrix, `every write path was asked as every caller (${wrValid.asked} of ${vMatrix})`);
-        assert.strictEqual(wrValid.answered, vMatrix, `every write request got a response (${wrValid.answered} of ${vMatrix})`);
+        assert.strictEqual(wrValid.answered, vMatrix, `every write request got a response (${wrValid.answered} of ${vMatrix}); missed: ${wrValid.missed.join(", ")}`);
         assert.deepStrictEqual(wrValid.missed, [], `every write request reached the app: ${wrValid.missed.join(", ")}`);
+        const others = new Set();
         for (const key of Object.keys(wrValid.byPath)) {
-            const who = key.split(' ')[0];
+            const [who, method, p] = key.split(' ');
             const status = wrValid.byPath[key];
             assert.notStrictEqual(wrValid.codes[key], 'events.bad_json', `${key} reached the route's own check`);
-            // The app owns one of the seeded subscriptions, so its own paths are answered (the route ran,
-            // which is what this case is about); the callers without the right are refused.
-            if (who !== 'appB') assert.ok(status >= 400, `${key} was refused by the route's own check (${status})`);
+            // Who may write what: app B has every cap and owns one of the subscriptions, the reader may write a
+            // checkpoint. Their own writes are answered; everyone else is refused by the route's own check -
+            // and a refusal by the shape of the body (422) is not an authorization, so it is not accepted here.
+            if (mayWrite(who, p, method)) {
+                assert.ok(status < 400, `${key} is ${who}'s to write and the route answered it (${status})`);
+                continue;
+            }
+            if (shaped(p)) {
+                assert.ok([401, 403, 404].includes(status), `${key} was refused by the route's own check (${status}), not by the shape of the body`);
+                continue;
+            }
+            // A route that answers with its own check whatever the body is (the FedCM exchange wants a signed
+            // assertion, for one): it ran, and it refused. The sweep says what those answers were, so the
+            // limit of the rule above is visible.
+            assert.ok(status >= 400, `${key} was refused by the route's own check (${status})`);
+            others.add(`${status} ${wrValid.codes[key] || 'no code'}`);
         }
         found.push(...wrValid.found);
+        if (others.size) process.stdout.write(`  the routes the crawl has no body for answered: ${[...others].sort().join(', ')}\n`);
     }
+    // Every redirect the crawl saw says where it points, and it points at this service or at the network's
+    // own sign-in page: a redirect the crawler cannot follow is not an answer, and a redirect to an outside
+    // host is not one either.
+    const network = String(w.config.networkUrl || 'https://openvibe.network').replace(/\/+$/, '');
+    const ours = (loc) => String(loc).startsWith('/') || String(loc).startsWith(network + '/') || String(loc) === network;
+    for (const [key, loc] of Object.entries(gets.redirects || {})) {
+        assert.ok(ours(loc), `${key} points at this service or the network (${loc})`);
+    }
+    assert.strictEqual((gets.redirects || {})['anonymous GET /api/v1/openapi.json'], '/openapi.json', 'the one public redirect points at the document');
     // Wrong tokens of every kind.
     const now = Math.floor(Date.now() / 1000);
     const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
@@ -189,6 +239,9 @@ t('crawl: no GET, refusal or error carries a secret, a token or the key', async 
     };
     const wr = await crawler.crawl(w.base, paths.filter((p) => p.startsWith('/api/v1/')), wrong, () => needles);
     found.push(...wr.found);
+    // Every wrong-token request reached the app and was read: a token that never got an answer is a hole in
+    // the sweep, not a refusal.
+    assert.deepStrictEqual(wr.missed, [], `every wrong-token request reached the app: ${wr.missed.join(", ")}`);
     // /api/v1/openapi.json is the one public redirect (308) this service answers: a token neither opens nor closes it.
     const ok2xx = Object.entries(wr.byPath).filter(([k, s]) => s < 400 && !k.includes(' /api/v1/openapi.json')).map(([k, s]) => `${k} → ${s}`);
     assert.deepStrictEqual(ok2xx, [], 'wrong tokens open nothing');
@@ -218,10 +271,14 @@ t('the routes the router stack does not name are served and crawled too', async 
     const md = await crawler.hit(w.base, 'GET', '/', { headers: { accept: 'text/markdown' } });
     assert.strictEqual(md.status, 200);
     assert.match(md.headers.get('content-type') || '', /text\/markdown/, 'Accept: text/markdown answers the Markdown twin');
-    const asked = await crawler.crawl(w.base, ['/'], { markdown: { accept: 'text/markdown' } }, () => ({}));
-    assert.strictEqual(asked.asked, 1, 'the crawler asked the negotiated page');
-    assert.strictEqual(asked.answered, 1, 'and read the answer');
-    assert.strictEqual(asked.byPath['markdown GET /'], 200);
+    // The negotiation as every caller, with the same needles: the Markdown twin is held to the same rule
+    // as the HTML page, and a caller's own token must not show up in it.
+    const asked = await crawler.crawl(w.base, ['/'], people, needlesFor, { headers: { accept: 'text/markdown' } });
+    assert.strictEqual(asked.asked, Object.keys(people).length, 'the crawler asked the negotiated page as every caller');
+    assert.strictEqual(asked.answered, Object.keys(people).length, 'and read every answer');
+    assert.deepStrictEqual(asked.missed, [], `every Markdown answer was read: ${asked.missed.join(", ")}`);
+    for (const who of Object.keys(people)) assert.strictEqual(asked.byPath[`${who} GET /`], 200, `the Markdown page answered ${who}`);
+    found.push(...asked.found);
 });
 
 t('deliveries, the log and the tables carry no secret', async () => {
