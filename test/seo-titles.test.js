@@ -71,6 +71,26 @@ function get(server, path) {
         } finally { server.close(); }
     });
 
+    await check('the summary separates signed+retried webhooks from pull and realtime replay', () => {
+        assert.ok(DESCRIPTION.includes('signed, retried webhooks'), 'webhooks are named signed and retried');
+        assert.ok(DESCRIPTION.includes('pull by cursor'), 'pull is described separately');
+        assert.ok(DESCRIPTION.includes('replay on the realtime stream'), 'realtime replay is described separately');
+    });
+
+    await check('the FAQ and per-event JSON-LD say signed, retried webhooks and separate pull/replay', () => {
+        const last = Date.parse('2026-10-29T09:41:00Z');
+        const stats = {
+            day: 1, week: 1, types: 1, services: [{ ns: 'live', n: 1 }], subscriptions: 0, consumers: 0,
+            delivered: 0, dead: 0, measuredAt: last,
+            public: [{ type: 'live.stream.started', n: 1, last }],
+        };
+        const html = String(renderHome({ siteUrl: 'https://openvibe.events', apiUrl: 'https://openvibe.events', stats }));
+        assert.ok(html.includes('signed webhook, retried with backoff'), 'FAQ names retried delivery');
+        assert.ok(html.includes('pull events with a cursor'), 'FAQ describes pull separately');
+        assert.ok(html.includes('replay on the realtime stream'), 'FAQ describes realtime replay separately');
+        assert.ok(html.includes('signed, retried webhook; any reader can pull'), 'per-event JSON-LD description matches');
+    });
+
     if (failed) { console.log(`\n${failed} failed`); process.exit(1); }
     console.log('\nall passed');
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -28,8 +28,7 @@ const NETWORK_URL = 'https://openvibe.network';
 const SOURCE = 'https://github.com/OpenVibers/OpenVibe.Events';
 // The site's own places, the same on every page. The guide lives on GitHub, so its row is named for where it goes.
 const NAV_LINKS = [{ label: 'Events', href: '/' }, { label: 'GitHub', href: `${SOURCE}#readme` }];
-const DESCRIPTION = 'An event bus and webhook delivery service: publish once and every subscriber gets it signed, '
-    + 'retried and replayable — by webhook, pull or realtime stream.';
+const DESCRIPTION = 'An event bus and webhook delivery service: publish once — subscribers get signed, retried webhooks; anyone can pull by cursor, or replay on the realtime stream.';
 
 /**
  * The page's JSON-LD in one script: every node in one @graph, so a page carries exactly one JSON-LD script.
@@ -122,7 +121,7 @@ const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(
 // A type with no words of its own reads as its publisher and what happened ("OpenVibe.Host: release published"), not
 // "An event of type host.release.published" over the same name again.
 const eventTitle = (type) => TYPE_WORDS[type] || `${serviceName(nsOf(type))}: ${String(type).split('.').slice(1).join(' ').replace(/_/g, ' ')}`;
-const eventDescription = (type) => `Published by ${serviceName(nsOf(type))} as ${type}. Every subscriber receives it as a signed webhook; any reader can pull it with a cursor.`;
+const eventDescription = (type) => `Published by ${serviceName(nsOf(type))} as ${type}. Every subscriber receives it as a signed, retried webhook; any reader can pull it with a cursor.`;
 const isoDate = (ms) => { const n = Number(ms); return Number.isFinite(n) && n > 0 ? new Date(n).toISOString() : null; };
 const humanDate = (ms) => {
     const d = new Date(Number(ms));
@@ -296,7 +295,7 @@ ${stats.services.length > top.length ? `<p class="hm-note">And ${esc(stats.servi
 
 /** Questions people ask first, answered from the README and the code. */
 const FAQ = [
-    ['What is OpenVibe.Events?', 'The event bus of the OpenVibe network. A service publishes an event once; Events stores it, then delivers it to every subscriber as a signed webhook, keeps it for pulls with a cursor, and streams public ones to browsers.'],
+    ['What is OpenVibe.Events?', 'The event bus of the OpenVibe network. A service publishes an event once; Events stores it, then delivers it to every subscriber as a signed webhook, retried with backoff; anyone can also pull events with a cursor, and public ones replay on the realtime stream to browsers.'],
     ['Who can publish?', 'OpenVibe services with the events.event.publish capability, and developer apps under their own project\'s names (app.<project_key>.*) with an app token from OpenVibe.Network.'],
     ['How do I know a webhook really came from Events?', 'Every delivery is signed over its timestamp and raw body (X-OpenVibe-Signature-V2). Check it with verifyDeliveryV2 from openvibe-sdk/events and refuse anything more than five minutes old.'],
     ['What if my endpoint is down?', 'The delivery is retried with backoff. One that keeps failing waits in the dead-letter queue, where it can be replayed, and a new subscription can catch up from a point in history.'],
