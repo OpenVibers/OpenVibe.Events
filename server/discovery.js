@@ -16,7 +16,7 @@
 const express = require('express');
 const cache = require('openvibe-shared/cache-policy');
 const seo = require('openvibe-shared/seo');
-const { DESCRIPTION } = require('./home');
+const { DESCRIPTION, BROWSER_REPLAY } = require('./home');
 
 const SOURCE = 'https://github.com/OpenVibers/OpenVibe.Events';
 const GUIDE = `${SOURCE}#readme`;
@@ -34,7 +34,7 @@ function details({ siteUrl, apiUrl }) {
         '',
         'Worker credential: the MCP task bridge at /mcp/agents authenticates workers independently of the JSON API: use a first-party OpenVibe.Network service token holding events.agents.work (a developer-app token is never a worker), or the scoped OAuth token for client_id dot with the agents.tasks scope. The loopback enqueue side /internal/agent-tasks uses a service token holding events.agents.enqueue.',
         '',
-        `Realtime: browsers follow topics over server-sent events at ${apiUrl}/realtime/stream; signed out, only public events, replayed within the public replay window; signed in (a fresh one-use ticket per connection), also the events about that person, replayed across the full retention. A reconnect resumes from its Last-Event-ID cursor, or is told about the gap when the position is too old to replay. Subject-visible events reach only the person they are about, internal events never reach a browser, and developer-app events are pull/subscribe only.`,
+        `Realtime: browsers follow topics over server-sent events at ${apiUrl}/realtime/stream. ${BROWSER_REPLAY} Clients that set request headers can also pass the cursor in Last-Event-ID. Subject-visible events reach only the matching person, internal events never reach a browser, and developer-app events are pull/subscribe only.`,
         '',
         `The guide is ${GUIDE}. The API and the realtime gateway are at ${apiUrl}; the product home is ${siteUrl}/.`,
     ].join('\n');

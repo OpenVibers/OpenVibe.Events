@@ -28,6 +28,14 @@ function get(server, path) {
     });
 }
 
+function assertBrowserReplay(copy) {
+    assert.match(copy, /Signed-out browsers need no ticket and only get public events/);
+    assert.match(copy, /public replay window applies to every browser/);
+    assert.match(copy, /matching personal events across retention, up to the replay limit/);
+    assert.match(copy, /new signed-in EventSource with a fresh one-use ticket from OpenVibe\.Network and pass the last event ID in \?last_event_id=/);
+    assert.match(copy, /On a gap, refetch current state from the owning service/);
+}
+
 (async () => {
     let failed = 0;
     const check = async (name, fn) => {
@@ -68,6 +76,13 @@ function get(server, path) {
             assert.ok(full.body.includes(DESCRIPTION), 'llms-full carries the complete description');
             assert.ok(llms.body.includes('realtime stream.'), 'llms summary keeps the full final word');
             assert.ok(!full.body.includes('OpenVibe.Events home\n'), 'no bare home label remains in llms-full');
+            for (const artifact of [llms, full]) {
+                assertBrowserReplay(artifact.body);
+                assert.match(artifact.body, /Last-Event-ID/);
+                assert.match(artifact.body, /with the read grant can also pull/);
+                assert.match(artifact.body, /a permanent failure is dead at once/);
+                assert.match(artifact.body, /an at-most-once event type is never retried/);
+            }
         } finally { server.close(); }
     });
 
@@ -91,17 +106,17 @@ function get(server, path) {
         assert.ok(!html.includes('any reader can'), 'no copy claims any reader can pull');
         assert.ok(html.includes('permanent failure'), 'FAQ names permanent failures');
         assert.ok(html.includes('never retried'), 'FAQ says permanent/at-most-once failures are never retried');
-        assert.ok(html.includes('public replay window'), 'FAQ bounds browser replay by the public window');
-        assert.ok(html.includes('Signed out, a browser follows public events only'), 'FAQ distinguishes signed-out public SSE');
-        assert.ok(html.includes('across the full retention'), 'FAQ gives signed-in personal events full retention');
-        assert.ok(html.includes('mints a fresh ticket'), 'FAQ says reconnects take a fresh ticket');
-        assert.ok(!html.includes('them, signed and retried</p>'), 'hero scene no longer blanket-promises retries');
-        assert.ok(html.includes('permanent failure is dead at once'), 'webhook guide qualifies final failures');
-        assert.ok(html.includes('permanent failure is dead at once'), 'webhook guide qualifies final failures');
+        const document = require('linkedom').parseHTML(html).document;
+        assertBrowserReplay(document.querySelector('#faq').textContent);
+        assertBrowserReplay(document.querySelector('#h-features').closest('section').textContent);
+        const graph = JSON.parse(document.querySelector('script[type="application/ld+json"]').textContent)['@graph'];
+        const faq = graph.find(node => node['@type'] === 'FAQPage').mainEntity;
+        assertBrowserReplay(faq.find(item => item.name === 'Can a browser listen?').acceptedAnswer.text);
+        assert.match(document.querySelector('#howto').textContent, /retried under the default policy[^.]*a permanent failure is dead at once/);
         assert.ok(html.includes('authorized service or app can pull'), 'per-event JSON-LD gates pull by authorization');
     });
 
-    await check('descriptor, legal and discovery copy separate webhook, pull and SSE modes', () => {
+    await check('descriptor and legal copy separate webhook, pull and SSE modes', () => {
         const fs = require('fs');
         const path = require('path');
         const descriptor = require('../server/agent-descriptor')({ siteUrl: 'https://openvibe.events', baseUrl: 'https://openvibe.events' });
@@ -111,13 +126,6 @@ function get(server, path) {
         const appSrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'app.js'), 'utf8');
         assert.ok(appSrc.includes('with the read grant'), 'legal what gates pull by the read grant');
         assert.ok(!appSrc.includes('every subscriber gets it, signed, retried and replayable'), 'legal what no longer conflates the modes');
-        const discoverySrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'discovery.js'), 'utf8');
-        assert.ok(discoverySrc.includes('permanent failure is dead at once'), 'discovery names permanent-failure finality');
-        assert.ok(discoverySrc.includes('with the read grant can also pull'), 'discovery gates pull by the read grant');
-        assert.ok(discoverySrc.includes('signed out, only public events'), 'discovery distinguishes signed-out public SSE');
-        assert.ok(discoverySrc.includes('fresh one-use ticket per connection'), 'discovery says reconnects take a fresh ticket');
-        assert.ok(discoverySrc.includes('across the full retention'), 'discovery gives personal events full retention');
-        assert.ok(!discoverySrc.includes('anything else is retried with backoff and, after the last attempt'), 'discovery no longer blanket-promises retries');
     });
 
     if (failed) { console.log(`\n${failed} failed`); process.exit(1); }

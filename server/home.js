@@ -29,6 +29,10 @@ const SOURCE = 'https://github.com/OpenVibers/OpenVibe.Events';
 // The site's own places, the same on every page. The guide lives on GitHub, so its row is named for where it goes.
 const NAV_LINKS = [{ label: 'Events', href: '/' }, { label: 'GitHub', href: `${SOURCE}#readme` }];
 const DESCRIPTION = 'An event bus and webhook delivery service: publish once — signed webhooks for subscribers, grant-gated cursor pulls, events replay on the realtime stream.';
+const BROWSER_REPLAY = 'Signed-out browsers need no ticket and only get public events. The public replay window applies to every browser. '
+    + 'Signed-in browsers can also replay matching personal events across retention, up to the replay limit. '
+    + 'Open each new signed-in EventSource with a fresh one-use ticket from OpenVibe.Network and pass the last event ID in ?last_event_id= to resume. '
+    + 'On a gap, refetch current state from the owning service.';
 
 /**
  * The page's JSON-LD in one script: every node in one @graph, so a page carries exactly one JSON-LD script.
@@ -300,7 +304,7 @@ const FAQ = [
     ['How do I know a webhook really came from Events?', 'Every delivery is signed over its timestamp and raw body (X-OpenVibe-Signature-V2). Check it with verifyDeliveryV2 from openvibe-sdk/events and refuse anything more than five minutes old.'],
     ['What if my endpoint is down?', 'Under the default at-least-once policy the delivery is retried with backoff up to the subscription limit, then waits in the dead-letter queue, where it can be replayed. A permanent failure (an endpoint that may not be called) is dead at once, and an at-most-once event type is never retried. A new subscription can catch up from a point in history.'],
     ['How long are events kept?', 'Thirty days in the hot store for delivery, pulls and replay, then a year in the replay tier for pulls and stream resumes.'],
-    ['Can a browser listen?', 'Yes. Server-sent events at /realtime/stream. Signed out, a browser follows public events only, replayed within the public replay window. Signed in, the page opens the stream with a one-use ticket from OpenVibe.Network and also receives the events about that person, replayed across the full retention. Every reconnect mints a fresh ticket and resumes from its Last-Event-ID cursor; anything older arrives as a gap event naming what was skipped.'],
+    ['Can a browser listen?', 'Yes. Server-sent events at /realtime/stream. ' + BROWSER_REPLAY],
     ['Are sandbox and production separate?', 'Yes. A developer app\'s sandbox events never reach production apps or subscriptions, and are pruned after seven days.'],
 ];
 
@@ -310,7 +314,7 @@ const FEATURES = [
     { icon: 'ov:bell', title: 'Signed webhooks', text: 'Subscribe with a topic pattern such as media.vod.*. Every delivery is HMAC-signed with its timestamp and retried with backoff under the default at-least-once policy; permanent failures are not retried.' },
     { icon: 'ov:history', title: 'Dead letters and replay', text: 'Deliveries that keep failing — and permanent failures at once — wait in a dead-letter queue. Replay them, or catch a new subscription up from a point in its history.' },
     { icon: 'ov:download', title: 'Pull with a cursor', text: 'Services and apps with the read grant read events in order with an opaque cursor when they would rather pull than receive webhooks.' },
-    { icon: 'ov:live', title: 'Realtime for browsers', text: 'Server-sent events, authorized per topic. Signed out, public events only within the public replay window; signed in, your own events replay across the full retention. Reconnects take a fresh one-use ticket and resume from the last cursor.' },
+    { icon: 'ov:live', title: 'Realtime for browsers', text: 'Server-sent events, authorized per topic. ' + BROWSER_REPLAY },
     { icon: 'ov:code', title: 'Developer apps', text: 'An app publishes under its own project\'s names and keeps sandbox and production apart: sandbox events never reach production.' },
 ];
 
@@ -560,4 +564,4 @@ ${kit.pageHead({ title: `Page not found`, icon: 'live', back: { href: '/', label
     });
 }
 
-module.exports = { renderHome, renderUpdates, renderNotFound, HOME_CSP, DESCRIPTION, sections, NAV_LINKS };
+module.exports = { renderHome, renderUpdates, renderNotFound, HOME_CSP, DESCRIPTION, BROWSER_REPLAY, sections, NAV_LINKS };
