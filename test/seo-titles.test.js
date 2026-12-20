@@ -71,9 +71,10 @@ function get(server, path) {
         } finally { server.close(); }
     });
 
-    await check('the summary separates signed+retried webhooks from pull and realtime replay', () => {
-        assert.ok(DESCRIPTION.includes('signed, retried webhooks'), 'webhooks are named signed and retried');
-        assert.ok(DESCRIPTION.includes('pull by cursor'), 'pull is described separately');
+    await check('the summary separates the three delivery modes and their gates', () => {
+        assert.ok(DESCRIPTION.includes('signed webhooks for subscribers'), 'webhooks are named for subscribers');
+        assert.ok(DESCRIPTION.includes('grant-gated cursor pulls'), 'pull is grant-gated, not anyone-can-pull');
+        assert.ok(!DESCRIPTION.includes('anyone can pull'), 'summary does not promise open pull');
         assert.ok(DESCRIPTION.includes('replay on the realtime stream'), 'realtime replay is described separately');
     });
 
@@ -85,10 +86,29 @@ function get(server, path) {
             public: [{ type: 'live.stream.started', n: 1, last }],
         };
         const html = String(renderHome({ siteUrl: 'https://openvibe.events', apiUrl: 'https://openvibe.events', stats }));
-        assert.ok(html.includes('signed webhook, retried with backoff'), 'FAQ names retried delivery');
-        assert.ok(html.includes('pull events with a cursor'), 'FAQ describes pull separately');
-        assert.ok(html.includes('replay on the realtime stream'), 'FAQ describes realtime replay separately');
-        assert.ok(html.includes('signed, retried webhook; any reader can pull'), 'per-event JSON-LD description matches');
+        assert.ok(html.includes('Services and apps with the read grant can also pull'), 'FAQ gates pull by the read grant');
+        assert.ok(!html.includes('anyone can also pull'), 'FAQ no longer promises open pull');
+        assert.ok(!html.includes('any reader can'), 'no copy claims any reader can pull');
+        assert.ok(html.includes('permanent failure'), 'FAQ names permanent failures');
+        assert.ok(html.includes('never retried'), 'FAQ says permanent/at-most-once failures are never retried');
+        assert.ok(html.includes('public replay window'), 'FAQ bounds browser replay by the public window');
+        assert.ok(html.includes('authorized service or app can pull'), 'per-event JSON-LD gates pull by authorization');
+    });
+
+    await check('descriptor, legal and discovery copy separate webhook, pull and SSE modes', () => {
+        const fs = require('fs');
+        const path = require('path');
+        const descriptor = require('../server/agent-descriptor')({ siteUrl: 'https://openvibe.events', baseUrl: 'https://openvibe.events' });
+        assert.ok(descriptor.purpose.includes('read grant'), 'descriptor gates pull by the read grant');
+        assert.ok(descriptor.purpose.includes('permanent failures are not retried'), 'descriptor qualifies retries by policy');
+        assert.ok(!descriptor.purpose.includes('every subscriber gets it signed, retried and replayable'), 'descriptor no longer conflates the modes');
+        const appSrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'app.js'), 'utf8');
+        assert.ok(appSrc.includes('with the read grant'), 'legal what gates pull by the read grant');
+        assert.ok(!appSrc.includes('every subscriber gets it, signed, retried and replayable'), 'legal what no longer conflates the modes');
+        const discoverySrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'discovery.js'), 'utf8');
+        assert.ok(discoverySrc.includes('permanent failure is dead at once'), 'discovery names permanent-failure finality');
+        assert.ok(discoverySrc.includes('with the read grant can also pull'), 'discovery gates pull by the read grant');
+        assert.ok(!discoverySrc.includes('anything else is retried with backoff and, after the last attempt'), 'discovery no longer blanket-promises retries');
     });
 
     if (failed) { console.log(`\n${failed} failed`); process.exit(1); }

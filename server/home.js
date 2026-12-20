@@ -28,7 +28,7 @@ const NETWORK_URL = 'https://openvibe.network';
 const SOURCE = 'https://github.com/OpenVibers/OpenVibe.Events';
 // The site's own places, the same on every page. The guide lives on GitHub, so its row is named for where it goes.
 const NAV_LINKS = [{ label: 'Events', href: '/' }, { label: 'GitHub', href: `${SOURCE}#readme` }];
-const DESCRIPTION = 'An event bus and webhook delivery service: publish once — subscribers get signed, retried webhooks; anyone can pull by cursor, or replay on the realtime stream.';
+const DESCRIPTION = 'An event bus and webhook delivery service: publish once — signed webhooks for subscribers, grant-gated cursor pulls, events replay on the realtime stream.';
 
 /**
  * The page's JSON-LD in one script: every node in one @graph, so a page carries exactly one JSON-LD script.
@@ -121,7 +121,7 @@ const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(
 // A type with no words of its own reads as its publisher and what happened ("OpenVibe.Host: release published"), not
 // "An event of type host.release.published" over the same name again.
 const eventTitle = (type) => TYPE_WORDS[type] || `${serviceName(nsOf(type))}: ${String(type).split('.').slice(1).join(' ').replace(/_/g, ' ')}`;
-const eventDescription = (type) => `Published by ${serviceName(nsOf(type))} as ${type}. Every subscriber receives it as a signed, retried webhook; any reader can pull it with a cursor.`;
+const eventDescription = (type) => `Published by ${serviceName(nsOf(type))} as ${type}. Every subscriber receives it as a signed webhook, retried under the default delivery policy; an authorized service or app can pull it with a cursor.`;
 const isoDate = (ms) => { const n = Number(ms); return Number.isFinite(n) && n > 0 ? new Date(n).toISOString() : null; };
 const humanDate = (ms) => {
     const d = new Date(Number(ms));
@@ -183,7 +183,7 @@ function eventCard(r, cat) {
     // data-ov-time: Shared's theme loader says it in the reader's own zone and clock; the UTC words are the fallback for
     // crawlers and no-script (plan item 13: the home printed UTC to everyone).
     const when = iso ? `<time datetime="${iso}" data-ov-time="day">${esc(humanDate(r.last))}</time>` : '<span class="hm-event-undated">date not recorded</span>';
-    // What every public event is (a signed webhook to each subscriber, a cursor for any reader) is said once, above the
+    // What every public event is (a signed webhook to each subscriber, a cursor for services and apps with the read grant) is said once, above the
     // list; each card says only its own: what happened, when it last arrived, who published it, how often, its name.
     void category;
     return `<li class="hm-event" id="event-${esc(slug(type))}" data-cat="${esc(cat)}">
@@ -218,7 +218,7 @@ function eventsSection(stats) {
         const firstOf = (ns) => list.find((r) => nsOf(r.type) === ns);
         const chips = cats.map((ns) => `<a class="pick-chip" href="#event-${esc(slug(String(firstOf(ns).type)))}">${esc(serviceName(ns))}</a>`).join('');
         const cards = list.map((r) => eventCard(r, String(cats.indexOf(nsOf(r.type))))).join('');
-        inner = `<p class="sc-lede">The public event types anyone may read, newest arrival first: when each last arrived, who published it and what it means. Subscribe to a pattern such as <code>live.stream.*</code> to get them as signed webhooks; any reader can also pull them with a cursor.</p>
+        inner = `<p class="sc-lede">The public event types anyone may read, newest arrival first: when each last arrived, who published it and what it means. Subscribe to a pattern such as <code>live.stream.*</code> to get them as signed webhooks; a service or app with the read grant can also pull them with a cursor.</p>
 <div class="pick pick-events" id="pick-events"><nav class="pick-row" data-ovk-scroll aria-label="Public events this week">${chips}</nav>
 <ul class="hm-events">${cards}</ul></div>
 ${publicTypes.length > list.length ? `<p class="hm-note">And ${esc(fmt(publicTypes.length - list.length))} more public event types this week.</p>` : ''}`;
@@ -295,22 +295,22 @@ ${stats.services.length > top.length ? `<p class="hm-note">And ${esc(stats.servi
 
 /** Questions people ask first, answered from the README and the code. */
 const FAQ = [
-    ['What is OpenVibe.Events?', 'The event bus of the OpenVibe network. A service publishes an event once; Events stores it, then delivers it to every subscriber as a signed webhook, retried with backoff; anyone can also pull events with a cursor, and public ones replay on the realtime stream to browsers.'],
+    ['What is OpenVibe.Events?', 'The event bus of the OpenVibe network. A service publishes an event once; Events stores it, then delivers it to every subscriber as a signed webhook. Services and apps with the read grant can also pull events with a cursor, and public ones replay on the realtime stream to browsers within the public replay window.'],
     ['Who can publish?', 'OpenVibe services with the events.event.publish capability, and developer apps under their own project\'s names (app.<project_key>.*) with an app token from OpenVibe.Network.'],
     ['How do I know a webhook really came from Events?', 'Every delivery is signed over its timestamp and raw body (X-OpenVibe-Signature-V2). Check it with verifyDeliveryV2 from openvibe-sdk/events and refuse anything more than five minutes old.'],
-    ['What if my endpoint is down?', 'The delivery is retried with backoff. One that keeps failing waits in the dead-letter queue, where it can be replayed, and a new subscription can catch up from a point in history.'],
+    ['What if my endpoint is down?', 'Under the default at-least-once policy the delivery is retried with backoff up to the subscription limit, then waits in the dead-letter queue, where it can be replayed. A permanent failure (an endpoint that may not be called) is dead at once, and an at-most-once event type is never retried. A new subscription can catch up from a point in history.'],
     ['How long are events kept?', 'Thirty days in the hot store for delivery, pulls and replay, then a year in the replay tier for pulls and stream resumes.'],
-    ['Can a browser listen?', 'Yes. Server-sent events at /realtime/stream, authorized per topic with a one-use ticket from OpenVibe.Network, and resumable after a reconnect.'],
+    ['Can a browser listen?', 'Yes. Server-sent events at /realtime/stream, authorized per topic with a one-use ticket from OpenVibe.Network. A reconnect resumes from its cursor: authorized events still retained replay first, and anything older — or outside the public replay window — arrives as a gap event naming what was skipped.'],
     ['Are sandbox and production separate?', 'Yes. A developer app\'s sandbox events never reach production apps or subscriptions, and are pruned after seven days.'],
 ];
 
 /** What the bus gives a service: the six things a reader can read the cards of. */
 const FEATURES = [
     { icon: 'ov:upload', title: 'Publish once', text: 'One event or up to a hundred at a time, stored atomically and numbered in order. Sending the same event id twice never stores it twice.' },
-    { icon: 'ov:bell', title: 'Signed webhooks', text: 'Subscribe with a topic pattern such as media.vod.*. Every delivery is HMAC-signed with its timestamp and retried with backoff.' },
-    { icon: 'ov:history', title: 'Dead letters and replay', text: 'Deliveries that keep failing wait in a dead-letter queue. Replay them, or catch a new subscription up from a point in its history.' },
-    { icon: 'ov:download', title: 'Pull with a cursor', text: 'Read events in order with an opaque cursor when you would rather pull than receive webhooks.' },
-    { icon: 'ov:live', title: 'Realtime for browsers', text: 'Server-sent events, authorized per topic with a one-use ticket from OpenVibe.Network, and resumable after a reconnect.' },
+    { icon: 'ov:bell', title: 'Signed webhooks', text: 'Subscribe with a topic pattern such as media.vod.*. Every delivery is HMAC-signed with its timestamp and retried with backoff under the default at-least-once policy; permanent failures are not retried.' },
+    { icon: 'ov:history', title: 'Dead letters and replay', text: 'Deliveries that keep failing — and permanent failures at once — wait in a dead-letter queue. Replay them, or catch a new subscription up from a point in its history.' },
+    { icon: 'ov:download', title: 'Pull with a cursor', text: 'Services and apps with the read grant read events in order with an opaque cursor when they would rather pull than receive webhooks.' },
+    { icon: 'ov:live', title: 'Realtime for browsers', text: 'Server-sent events, authorized per topic with a one-use ticket from OpenVibe.Network, and resumable after a reconnect within retention and the public replay window.' },
     { icon: 'ov:code', title: 'Developer apps', text: 'An app publishes under its own project\'s names and keeps sandbox and production apart: sandbox events never reach production.' },
 ];
 
@@ -354,7 +354,7 @@ ${pickBlock({
         eyebrow: 'OpenVibe.Events · part of OpenVibe Services · alpha',
         title: 'Events your services', accent: 'can count on.',
         lede: 'The event backbone of the OpenVibe network. Publish an event once and every subscriber gets it: stored durably, signed, '
-            + `retried with backoff, and replayable after a failure.${publishers ? ` ${publishers} OpenVibe services published to it this week.` : ''}`,
+            + `retried with backoff under the default policy, and replayable after a failure.${publishers ? ` ${publishers} OpenVibe services published to it this week.` : ''}`,
         actions: [{ label: 'Read the guide', href: `${SOURCE}#readme`, primary: true }, { label: 'See an example', href: '#examples' }],
         // The hero's picture is the bus's own week (2026-11-10; the owner: no more "generic circled" homes): who
         // published, how much, and how many subscriptions received it. Real counts only: with fewer than two

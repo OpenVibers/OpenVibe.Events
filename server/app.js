@@ -64,7 +64,7 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
         "id": "events",
         "service": "events",
         "profile": "service",
-        "what": "Publish an event once and every subscriber gets it, signed, retried and replayable: webhooks, a pull API with a cursor, dead letters and realtime streams for the browser.",
+        "what": "Publish an event once: signed webhooks for subscribers, a cursor pull API for services and apps with the read grant, dead letters, and authorized realtime streams for browsers.",
         "makes": [
                 "your topics, subscriptions and webhook endpoints",
                 "the events you publish, kept so subscribers can replay them"
