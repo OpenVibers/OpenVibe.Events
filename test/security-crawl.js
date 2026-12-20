@@ -97,6 +97,19 @@ function leaks(res, needles) {
 }
 
 /**
+ * Whether a Location points at this service: our own path, or the network's own address. A Location that
+ * starts with a slash is our own path - unless it is protocol-relative ('//host' or '/\host'): a browser
+ * follows those to another host, so a redirect to one is an outside target and the guard must not accept it.
+ */
+function localLocation(loc, network) {
+    const l = String(loc || '');
+    if (/^[/\\]{2}/.test(l)) return false;       // protocol-relative: another host
+    if (l.startsWith('/')) return true;          // our own path
+    const net = String(network || '').replace(/\/+$/, '');
+    return l.startsWith(net + '/') || l === net;
+}
+
+/**
  * One request. The answer is told apart from a failure to read one:
  *   'read'       the body was read (an ordinary answer, a redirect, or a stream that ended on its own)
  *   'sampled'    a live stream we stopped reading on purpose after `streamMs`
@@ -212,4 +225,4 @@ async function crawl(base, paths, people, needlesFor, { method = 'GET', body, he
     return { found, answered, asked, missed, statuses, byPath, codes, redirects, howByPath };
 }
 
-module.exports = { CRAWL_CONCURRENCY, mountPath, listRoutes, expand, pathsFor, forms, leaks, hit, crawl };
+module.exports = { CRAWL_CONCURRENCY, mountPath, listRoutes, expand, pathsFor, forms, leaks, localLocation, hit, crawl };

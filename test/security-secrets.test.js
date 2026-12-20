@@ -219,7 +219,9 @@ t('crawl: no GET, refusal or error carries a secret, a token or the key', async 
     // own sign-in page: a redirect the crawler cannot follow is not an answer, and a redirect to an outside
     // host is not one either.
     const network = String(w.config.networkUrl || 'https://openvibe.network').replace(/\/+$/, '');
-    const ours = (loc) => String(loc).startsWith('/') || String(loc).startsWith(network + '/') || String(loc) === network;
+    // A Location that starts with a slash is our own path - unless it is protocol-relative ('//host' or
+    // '/\host'): a browser follows those to another host, so a redirect to one is an outside target.
+    const ours = (loc) => crawler.localLocation(loc, network);
     for (const [key, loc] of Object.entries(gets.redirects || {})) {
         assert.ok(ours(loc), `${key} points at this service or the network (${loc})`);
     }

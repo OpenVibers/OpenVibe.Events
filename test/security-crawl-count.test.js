@@ -147,4 +147,16 @@ t('the crawler tells a sampled stream from an unreadable one', async () => {
     }
 });
 
+t('a Location that points off-site is not ours, however it is written', async () => {
+    const net = 'https://openvibe.network';
+    assert.ok(crawler.localLocation('/openapi.json', net), 'our own path is ours');
+    assert.ok(crawler.localLocation('https://openvibe.network/x', net), 'the network address is ours');
+    assert.ok(crawler.localLocation('https://openvibe.network', net), 'and the network itself');
+    // The case the guard used to accept: a protocol-relative Location is another host, and a browser follows it.
+    assert.ok(!crawler.localLocation('//external.example/x', net), 'a protocol-relative Location is not ours');
+    assert.ok(!crawler.localLocation('/\\external.example', net), 'and one with a backslash is not either');
+    assert.ok(!crawler.localLocation('https://external.example/x', net), 'an outside address is not ours');
+    assert.ok(!crawler.localLocation('http://openvibe.network/x', net), 'and the same host over another scheme is not');
+});
+
 t.run();
