@@ -16,7 +16,7 @@
 const express = require('express');
 const cache = require('openvibe-shared/cache-policy');
 const seo = require('openvibe-shared/seo');
-const { DESCRIPTION } = require('./home');
+const { DESCRIPTION, BROWSER_REPLAY } = require('./home');
 
 const SOURCE = 'https://github.com/OpenVibers/OpenVibe.Events';
 const GUIDE = `${SOURCE}#readme`;
@@ -28,13 +28,13 @@ function details({ siteUrl, apiUrl }) {
         '',
         `Publishing: POST ${apiUrl}/api/v1/events takes one event envelope or up to a hundred at a time, stored atomically and given one global order. A service may only publish the event types its own namespace owns, a repeat of an event id is answered 200 with duplicate: true and is never stored twice, and a producer can redact what it published: the named events become tombstones that every read path serves from then on.`,
         '',
-        `Subscriptions and delivery: a subscription is a topic pattern such as media.vod.* and an endpoint (http on 127.0.0.1 or an OpenVibe host). Each delivery is an HMAC-signed POST (X-OpenVibe-Signature-V2, over the timestamp and the raw body, inside a five-minute window) and answers 2xx once the event is safely stored; anything else is retried with backoff and, after the last attempt, waits in a dead-letter queue that operators replay. Consumers can also pull in order instead, with an opaque cursor that crosses the retention tiers without a gap.`,
+        `Subscriptions and delivery: a subscription is a topic pattern such as media.vod.* and an endpoint (http on 127.0.0.1 or an OpenVibe host). Each delivery is an HMAC-signed POST (X-OpenVibe-Signature-V2, over the timestamp and the raw body, inside a five-minute window) and answers 2xx once the event is safely stored; anything else is retried with backoff under the default at-least-once policy and, after the last attempt, waits in a dead-letter queue that operators replay; a permanent failure is dead at once, and an at-most-once event type is never retried. Services and apps with the read grant can also pull in order instead, with an opaque cursor that crosses the retention tiers.`,
         '',
         'Developer apps: an app signs in through OpenVibe.Network (client credentials, audience openvibe.events) and publishes, reads and subscribes on the same routes under the events.app.* capabilities, scoped to its own project and environment. Sandbox events never reach production, app webhook endpoints must be public HTTPS addresses, and per-project quotas are enforced here.',
         '',
         'Worker credential: the MCP task bridge at /mcp/agents authenticates workers independently of the JSON API: use a first-party OpenVibe.Network service token holding events.agents.work (a developer-app token is never a worker), or the scoped OAuth token for client_id dot with the agents.tasks scope. The loopback enqueue side /internal/agent-tasks uses a service token holding events.agents.enqueue.',
         '',
-        `Realtime: browsers follow topics over server-sent events at ${apiUrl}/realtime/stream with a one-use ticket from OpenVibe.Network; a reconnect resumes from its last cursor, or is told about the gap when the position is too old to replay. Subject-visible events reach only the person they are about, and internal events never reach a browser.`,
+        `Realtime: browsers follow topics over server-sent events at ${apiUrl}/realtime/stream. ${BROWSER_REPLAY} Clients that set request headers can also pass the cursor in Last-Event-ID. Subject-visible events reach only the matching person, internal events never reach a browser, and developer-app events are pull/subscribe only.`,
         '',
         `The guide is ${GUIDE}. The API and the realtime gateway are at ${apiUrl}; the product home is ${siteUrl}/.`,
     ].join('\n');
