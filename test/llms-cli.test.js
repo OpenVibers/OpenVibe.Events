@@ -78,7 +78,7 @@ async function check(name, fn) {
                 assert.ok(llms.text.includes('curl -fsS "https://api.openvibe.events/limits.json" | jq \'.limits | map(.id)\''), 'limits recipe uses the API origin');
                 assert.ok(llms.text.includes('curl -fsS -H "Accept: text/markdown" "https://openvibe.events/" | head -20'), 'home Markdown recipe uses the site origin');
                 assert.ok(llms.text.includes('[OpenAPI 3.1 document](https://api.openvibe.events/openapi.json)'), 'OpenAPI link uses the API origin');
-                assert.ok(llms.text.includes('[OpenVibe.Events home](https://openvibe.events/'), 'home link uses the site origin');
+                assert.ok(llms.text.includes('[OpenVibe.Events: durable events, signed webhooks and replay](https://openvibe.events/'), 'home link uses the site origin');
                 const full = await request(separate.base, 'GET', '/llms-full.txt');
                 assert.strictEqual(full.status, 200);
                 assert.ok(full.text.includes('curl -fsS "https://api.openvibe.events/openapi.json"'), 'llms-full API recipe uses the API origin');
