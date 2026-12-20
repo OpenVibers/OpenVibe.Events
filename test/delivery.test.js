@@ -258,11 +258,16 @@ t('backpressure: one in flight per subscription, <= maxInflight (20) overall', a
     let peak = 0;
     const perSub = new Map();
     let perSubPeak = 0;
+    // Fetches hold open until released, so the peak is observed, not raced: with a fixed sleep the
+    // starts stagger through signing and an early fetch can finish before the last one begins,
+    // reading 19 on a loaded runner even though every slot was used.
+    let release;
+    const held = new Promise((r) => { release = r; });
     const fetchImpl = async (url, init) => {
         const sub = init.headers['X-OpenVibe-Subscription-Id'];
         concurrent++; peak = Math.max(peak, concurrent);
         perSub.set(sub, (perSub.get(sub) || 0) + 1); perSubPeak = Math.max(perSubPeak, perSub.get(sub));
-        await sleep(15);
+        await held;
         concurrent--; perSub.set(sub, perSub.get(sub) - 1);
         return new Response(null, { status: 204 });
     };
@@ -272,9 +277,12 @@ t('backpressure: one in flight per subscription, <= maxInflight (20) overall', a
         assert.strictEqual(r.status, 201);
     }
     for (let i = 0; i < 3; i++) await request(bp.base, 'POST', '/api/v1/events', { token: live, body: envelope('live', { event_type: 'live.bp.x' }) });
-    await bp.worker.drain();
+    const draining = bp.worker.drain();
+    for (let i = 0; i < 300 && concurrent < 20; i++) await sleep(10);
     assert.strictEqual(peak, 20, `peak in flight ${peak}`);
     assert.strictEqual(perSubPeak, 1);
+    release();
+    await draining;
     assert.strictEqual((await bp.store.deliveryCounts({ fresh: true })).delivered, 75);
     await bp.stop();
 });
