@@ -117,10 +117,19 @@ async function hit(base, method, p, { headers = {}, body, streamMs = 250 } = {})
 }
 
 /**
+ * The number of requests this repo's crawler asks at a time. The crawler asks CRAWL_CONCURRENCY
+ * requests at a time - the GET half and the write half go through the same crawler with the same
+ * number in flight. This number is this repo's own measurement - the PR body of the change that
+ * added this file carries the measurement behind them - and test/security-crawl-concurrency.test.js
+ * measures the requests really in flight against it, so the claim cannot drift from the code again.
+ */
+const CRAWL_CONCURRENCY = 8;
+
+/**
  * Requests every path as every caller ({ who: headers }). `needlesFor(who)` names what that caller
  * must never see. Resolves { found, answered, statuses, byPath }.
  */
-async function crawl(base, paths, people, needlesFor, { method = 'GET', body, concurrency = 8 } = {}) {
+async function crawl(base, paths, people, needlesFor, { method = 'GET', body, concurrency = CRAWL_CONCURRENCY } = {}) {
     const found = [];
     const statuses = {};
     const byPath = {};
@@ -147,4 +156,4 @@ async function crawl(base, paths, people, needlesFor, { method = 'GET', body, co
     return { found, answered, asked, missed, statuses, byPath };
 }
 
-module.exports = { mountPath, listRoutes, expand, pathsFor, forms, leaks, hit, crawl };
+module.exports = { CRAWL_CONCURRENCY, mountPath, listRoutes, expand, pathsFor, forms, leaks, hit, crawl };
