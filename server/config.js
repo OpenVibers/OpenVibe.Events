@@ -132,9 +132,10 @@ function sourcePrefixes(env) {
         const own = namespaceOf(source);
         const foreign = [...declaredFor(source)];
         for (const p of prefixes) {
-            const ok = typeof p === 'string' && (p.split('.')[0] === own || foreign.some((t) => p === t || p.startsWith(`${t}.`) || t.startsWith(p)));
+            // Own prefixes must be segment-bound (trailing dot): "live" would also match livehelp.*.
+            const ok = typeof p === 'string' && ((p.split('.')[0] === own && p.endsWith('.')) || foreign.some((t) => p === t || p.startsWith(`${t}.`) || t.startsWith(p)));
             if (!ok) {
-                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${own}." (or be an event type its Contracts manifest declares)`);
+                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must be a segment-bound "${own}." prefix (or an event type its Contracts manifest declares)`);
             }
         }
         // Declared foreign types ride the exact-type grant, never the prefix map: an env entry equal
@@ -143,7 +144,7 @@ function sourcePrefixes(env) {
         // from the prefix list (the exact grant still covers the declared type itself); a source left
         // with no prefixes publishes only its exact declared types. Narrow own-namespace policies
         // (live.stream.) are untouched.
-        map[source] = prefixes.filter((p) => p.split('.')[0] === own);
+        map[source] = prefixes.filter((p) => p.split('.')[0] === own && p.endsWith('.'));
     }
     return map;
 }
@@ -154,7 +155,9 @@ function sharedPrefixes(env, map) {
         if (!/^[a-z][a-z0-9-]*\.$/.test(p)) throw new Error(`EVENTS_SHARED_PREFIXES: bad prefix "${p}"`);
         const source = p.slice(0, -1);
         if (source === 'app' || source.startsWith('app-')) throw new Error(`EVENTS_SHARED_PREFIXES: "${p}" is reserved for developer apps`);
-        if (Object.keys(map).some((k) => namespaceOf(k) === source)) {
+        // Registered namespaces stay reserved even when an explicit policy omits the source: omitting
+        // ai from the map must not free "ai." for anyone to claim as a shared prefix.
+        if ([...DEFAULT_SOURCES, ...Object.keys(map)].some((k) => namespaceOf(k) === source)) {
             throw new Error(`EVENTS_SHARED_PREFIXES: "${p}" belongs to source "${source}", not to the network`);
         }
     }

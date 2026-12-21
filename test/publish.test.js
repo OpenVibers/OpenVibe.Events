@@ -168,6 +168,27 @@ t('ai.activity: internal only, pinned schema, site bound to the authenticated pr
     assert.strictEqual(r.body.code, 'events.type_not_allowed', 'undeclared foreign types stay refused until the contracts pin lands');
 });
 
+t('ai.activity trace is independent of its batch siblings and the request trace', async () => {
+    const ai = serviceToken('ai', ['events.event.publish']);
+    const payload = { kind: 'ai_run', site: 'ai', at: '2026-12-20T10:00:00.000Z', counts: { actions: 1 }, actor: null };
+    const activity = envelope('ai', { event_type: 'ai.activity', visibility: 'internal', subject: { type: 'service', id: 'ai' }, payload, trace_id: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' });
+    const sibling = envelope('ai', { event_type: 'ai.stream.started' });
+    const r = await request(h.base, 'POST', '/api/v1/events', {
+        token: ai,
+        headers: { traceparent: '00-cccccccccccccccccccccccccccccccc-dddddddddddddddddd-01' },
+        body: { events: [sibling, activity] },
+    });
+    assert.strictEqual(r.status, 201, r.text);
+    const [sibRes, actRes] = r.body.results;
+    const sib = await h.store.getEvent(sibRes.event_id);
+    const act = await h.store.getEvent(actRes.event_id);
+    assert.match(act.trace_id, /^[0-9a-f]{32}$/);
+    assert.notStrictEqual(act.trace_id, 'cccccccccccccccccccccccccccccccc', 'not the request/batch trace');
+    assert.notStrictEqual(act.trace_id, 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 'not even the producer preset: Events mints its own');
+    assert.match(sib.trace_id, /^[0-9a-f]{32}$/, 'the sibling carries its own stored trace');
+    assert.notStrictEqual(act.trace_id, sib.trace_id, 'not the sibling event trace');
+});
+
 t('a bot service principal publishes bot.* only', async () => {
     const bot = serviceToken('bot', ['events.event.publish']);
     let r = await request(h.base, 'POST', '/api/v1/events', { token: bot, body: envelope('bot', { event_type: 'bot.robot.online' }) });

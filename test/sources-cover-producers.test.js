@@ -42,6 +42,8 @@ for (const src of Object.keys(table)) {
     const omitted = load({ EVENTS_SOURCE_PREFIXES: envMap({ live: ['live.'] }) });
     assert.strictEqual(omitted.sourcePrefixes.media, undefined, 'an omitted source has no prefixes');
     assert.ok(omitted.sourceExactTypes.media.includes('views.milestone'), 'an omitted declaration is restored as an exact grant');
+    assert.throws(() => load({ EVENTS_SOURCE_PREFIXES: envMap({ live: ['live'] }) }), /segment-bound/, 'an unsegmented own prefix (live) must not match livehelp.*');
+    assert.throws(() => load({ EVENTS_SOURCE_PREFIXES: envMap({ live: ['live.'] }), EVENTS_SHARED_PREFIXES: 'ai.' }), /belongs to source "ai"/, 'a registered namespace stays reserved even when omitted from the override map');
     const exactOnly = load({ EVENTS_SOURCE_PREFIXES: envMap({ media: ['views.milestone'] }) });
     assert.deepStrictEqual(exactOnly.sourcePrefixes.media, [], 'exact-only source keeps an empty prefix list, not its whole namespace');
 }

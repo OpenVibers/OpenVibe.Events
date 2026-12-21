@@ -41,16 +41,20 @@ function subjectIs(row, subject) {
 
 /** The payload names the person as its actor (a consented identity inside the publisher's record,
  *  e.g. a pre-enforcement ai.activity row): like the envelope actor, it is theirs to export and
- *  erase in both tiers, even though publish now keeps activity anonymous. */
+ *  erase in both tiers, even though publish now keeps activity anonymous. Shapes seen in the wild:
+ *  the pinned ai.activity consent object {subject_id, show_my_ai_activity}, the legacy envelope
+ *  SubjectRef {type:'user', id}, and the legacy bare string id. */
 function payloadActorIs(row, subject) {
     if (!row || !row.payload) return false;
     let p = null;
     try { p = typeof row.payload === 'string' ? JSON.parse(row.payload) : row.payload; } catch { return false; }
     const a = p && p.actor;
-    return Boolean(a) && a.type === 'user' && a.id === subject;
+    if (typeof a === 'string') return a === subject;
+    if (!a || typeof a !== 'object') return false;
+    return a.subject_id === subject || (a.type === 'user' && a.id === subject);
 }
 
-const PAYLOAD_ACTOR = `(payload::jsonb -> 'actor' ->> 'type' = 'user' AND payload::jsonb -> 'actor' ->> 'id' = $1)`;
+const PAYLOAD_ACTOR = `((payload::jsonb -> 'actor' ->> 'type' = 'user' AND payload::jsonb -> 'actor' ->> 'id' = $1) OR payload::jsonb -> 'actor' ->> 'subject_id' = $1 OR (jsonb_typeof(payload::jsonb -> 'actor') = 'string' AND payload::jsonb ->> 'actor' = $1))`;
 
 /** The events that name the person, in the hot store. */
 async function hotRows(db, subject) {
@@ -99,17 +103,24 @@ async function extraErase(t, subjects, counts) {
         const hot = await t.many(`SELECT * FROM events WHERE (actor::jsonb ->> 'type' = 'user' AND actor::jsonb ->> 'id' = $1) OR (subject_type = 'user' AND subject_id = $1) OR ${PAYLOAD_ACTOR} FOR UPDATE`, [subject]);
         for (const r of hot) {
             const cols = redaction.tombstone(r, { by, at: now });
-            await t.exec('UPDATE events SET payload = $1, actor = $2, size_bytes = $3, redacted_at = $4, redacted_by = $5 WHERE id = $6',
-                [cols.payload, cols.actor, cols.size_bytes, cols.redacted_at, cols.redacted_by, r.id]);
+            // A recognized tombstone must not retain the erased subject: when the event was about
+            // the erased person, the subject becomes the producer service like the actor does.
+            const scrub = subjectIs(r, subject);
+            const subjectType = scrub ? 'service' : r.subject_type;
+            const subjectId = scrub ? r.source : r.subject_id;
+            if (scrub) cols.size_bytes += subjectId.length - String(r.subject_id || '').length;
+            await t.exec('UPDATE events SET payload = $1, actor = $2, size_bytes = $3, redacted_at = $4, redacted_by = $5, subject_type = $6, subject_id = $7 WHERE id = $8',
+                [cols.payload, cols.actor, cols.size_bytes, cols.redacted_at, cols.redacted_by, subjectType, subjectId, r.id]);
         }
         counts.add(counts.erased, 'events', hot.length);
         // The replay tier: the body holds the actor, so its rows are opened, tombstoned and packed again.
         const archived = await archivedRows(t, subject);
         for (const r of archived) {
             const cols = redaction.tombstone(r, { by, at: now });
+            const scrubbed = subjectIs(r, subject) ? { ...r, subject_type: 'service', subject_id: r.source } : r;
             // The replay tier keeps the redaction's who in the packed body; the table itself has only the marker.
-            await t.exec('UPDATE events_archive SET body = $1, redacted_at = $2 WHERE id = $3',
-                [archive.pack({ ...r, ...cols }), cols.redacted_at, r.id]);
+            await t.exec('UPDATE events_archive SET body = $1, redacted_at = $2, subject_type = $3, subject_id = $4 WHERE id = $5',
+                [archive.pack({ ...scrubbed, ...cols }), cols.redacted_at, scrubbed.subject_type, scrubbed.subject_id, r.id]);
         }
         counts.add(counts.erased, 'events_replay', archived.length);
         // The agent bridge's own rows naming this person as a worker: batches and idempotency records go;

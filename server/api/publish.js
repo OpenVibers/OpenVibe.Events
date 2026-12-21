@@ -27,6 +27,7 @@
  * insertBatch's transaction; a request refused with a problem counts as one error, sampled with its
  * code, status and trace id (and the event id, when one event was refused).
  */
+const crypto = require('crypto');
 const express = require('express');
 const { validate, http, catalog } = require('openvibe-contracts');
 const { StoreError } = require('../store');
@@ -112,6 +113,10 @@ function publishRouter({ config, store, auth, worker, realtime, limits, fabric =
         // are internal only, must match the pinned ai.activity@1 payload, and the claimed site must
         // be the authenticated producer's own site (config.activitySites).
         if (env.event_type === 'ai.activity') {
+            // A trace independent of identifying sibling events in the same batch/request: neither
+            // the batch header trace nor a producer-preset value links this row to its neighbours
+            // in reads, replay or delivery. (Producers preset one too; Events guarantees it.)
+            env.trace_id = crypto.randomBytes(16).toString('hex');
             if (env.visibility !== 'internal') {
                 return { status: 403, code: 'events.activity_visibility', detail: 'ai.activity raw events are internal only' };
             }
