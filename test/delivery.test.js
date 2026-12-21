@@ -275,18 +275,25 @@ t('backpressure: one in flight per subscription, <= maxInflight (20) overall', a
         return new Response(null, { status: 204 });
     };
     const bp = await boot({ deliveryFetch: fetchImpl });
-    for (let i = 0; i < 25; i++) {
-        const r = await request(bp.base, 'POST', '/api/v1/subscriptions', { token: serviceToken(`bp${i}`, ['events.subscription.manage']), body: { topic_pattern: 'live.bp.*', endpoint: 'http://127.0.0.1:9/hook' } });
-        assert.strictEqual(r.status, 201);
+    let gateFailsafe;
+    try {
+        for (let i = 0; i < 25; i++) {
+            const r = await request(bp.base, 'POST', '/api/v1/subscriptions', { token: serviceToken(`bp${i}`, ['events.subscription.manage']), body: { topic_pattern: 'live.bp.*', endpoint: 'http://127.0.0.1:9/hook' } });
+            assert.strictEqual(r.status, 201);
+        }
+        for (let i = 0; i < 3; i++) await request(bp.base, 'POST', '/api/v1/events', { token: live, body: envelope('live', { event_type: 'live.bp.x' }) });
+        gateFailsafe = setTimeout(releaseGate, 8000); // never hang the drain if the wave size changes
+        await bp.worker.drain();
+
+        // Both peaks include all 75 deliveries, not just the blocked first wave.
+        assert.strictEqual(peak, 20, `peak in flight ${peak}`);
+        assert.strictEqual(perSubPeak, 1, 'never two in flight for one subscription, across every batch');
+        assert.strictEqual((await bp.store.deliveryCounts({ fresh: true })).delivered, 75);
+    } finally {
+        clearTimeout(gateFailsafe);
+        releaseGate();
+        await bp.stop();
     }
-    for (let i = 0; i < 3; i++) await request(bp.base, 'POST', '/api/v1/events', { token: live, body: envelope('live', { event_type: 'live.bp.x' }) });
-    const gateFailsafe = setTimeout(() => releaseGate(), 8000); // never hang the drain if the wave size changes
-    await bp.worker.drain();
-    clearTimeout(gateFailsafe);
-    assert.strictEqual(peak, 20, `peak in flight ${peak}`);
-    assert.strictEqual(perSubPeak, 1);
-    assert.strictEqual((await bp.store.deliveryCounts({ fresh: true })).delivered, 75);
-    await bp.stop();
 });
 
 t('the real loop delivers without drain()', async () => {
