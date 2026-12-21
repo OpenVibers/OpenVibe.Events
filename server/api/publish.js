@@ -100,8 +100,12 @@ function publishRouter({ config, store, auth, worker, realtime, limits, fabric =
         // A source owns its own namespace; a network-wide prefix (server/config sharedPrefixes, e.g.
         // provider.* for storage provider telemetry) may be published by any first-party service.
         const allowed = [...prefixes, ...(config.sharedPrefixes || [])];
-        if (!allowed.some(p => env.event_type.startsWith(p))) {
-            return { status: 403, code: 'events.type_not_allowed', detail: `${env.source} may publish ${allowed.map(p => `${p}*`).join(', ')} only, not ${env.event_type}` };
+        // A prefix ends with a dot (the source's own namespace, or a network-wide shared prefix). A type a producer
+        // declared outside its namespace is granted as that exact type, never as a prefix of its own: a producer that
+        // declared ai.activity may publish ai.activity, not ai.activity.something.
+        if (!allowed.some(p => (p.endsWith('.') ? env.event_type.startsWith(p) : env.event_type === p))) {
+            const may = allowed.map(p => (p.endsWith('.') ? `${p}*` : p)).join(', ');
+            return { status: 403, code: 'events.type_not_allowed', detail: `${env.source} may publish ${may} only, not ${env.event_type}` };
         }
         if (env.event_type === USERNAME_CHANGE || env.event_type === 'network.user.updated') {
             if (principal.service !== 'network' || env.visibility !== 'internal') {
@@ -109,6 +113,23 @@ function publishRouter({ config, store, auth, worker, realtime, limits, fabric =
             }
             if (env.event_type === USERNAME_CHANGE && !validUsernameEvent(env)) {
                 return { status: 422, code: 'events.invalid_envelope', detail: 'invalid Network username snapshot' };
+            }
+        }
+        if (env.event_type === 'ai.activity') {
+            // The shared AI activity feed (plan-ai-activity-1217): a first-party event that is never public. The payload
+            // must fit ai.activity@1 - the kind and the site from the vocabulary, the minute the work ended, the counts,
+            // and the consenting user subject or null (no prompts, no outputs, no free text, nobody named without the
+            // switch) - and the event itself stays internal, so no shared cache and no reader ever sees the raw event.
+            if (env.visibility !== 'internal') {
+                return { status: 403, code: 'events.identity_visibility', detail: 'AI activity is internal only' };
+            }
+            const activity = validate('ai.activity@1', env.payload);
+            if (!activity.valid) {
+                return { status: 422, code: 'events.invalid_envelope', detail: 'payload does not match ai.activity@1', errors: activity.errors };
+            }
+            // The envelope names the producing service and nothing else: no job, no person, no machine, no project.
+            if (env.subject?.type !== 'service' || env.subject.id !== env.source || env.actor?.type !== 'service' || env.actor.id !== env.source) {
+                return { status: 403, code: 'events.actor_mismatch', detail: 'an activity event names the producing service as its actor and subject, and nothing else' };
             }
         }
         return { env };

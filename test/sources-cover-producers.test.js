@@ -16,10 +16,13 @@ assert.deepStrictEqual(missing, [], `producers that may not publish: ${missing.j
 // A producer may also publish into any namespace its Contracts manifest declares (media -> views.milestone -> views.*).
 const shared = DEFAULT_SHARED_PREFIXES.map((p) => p.slice(0, -1));
 const table = load({}).sourcePrefixes;
+// The publisher's own rule (server/api/publish.js): a prefix ends with a dot, a type a producer declared outside its
+// namespace is that exact type. So a manifest may not claim a type under a declared one - the publisher would refuse it.
+const covers = (t, allowed) => allowed.some((p) => (p.endsWith('.') ? String(t).startsWith(p) : String(t) === p));
 const outside = manifests.flatMap((m) => {
     const id = m.id || m.service;
     const allowed = table[id] || [`${namespaceOf(id)}.`];
-    return (m.eventsProduced || []).filter((t) => id !== 'events' && !allowed.some((p) => String(t).startsWith(p)) && !shared.includes(String(t).split('.')[0])).map((t) => `${id}: ${t}`);
+    return (m.eventsProduced || []).filter((t) => id !== 'events' && !covers(t, allowed) && !shared.includes(String(t).split('.')[0])).map((t) => `${id}: ${t}`);
 });
 assert.deepStrictEqual(outside, [], 'every produced event type is covered by its producer\'s sources-table prefixes');
 assert.ok(table.media.includes('views.milestone') && !table.media.includes('views.'), 'media may publish its declared views.milestone, not the whole views namespace');
