@@ -234,6 +234,51 @@ t('replay from_seq re-sends retained matching events (new subscription catches u
     await stub.close();
 });
 
+t('a pause keeps its missed events: resume reports them, delivers them once or discards them only when told', async () => {
+    const stub = await subscriber();
+    const sub = (await subscribe(media, { topic_pattern: 'live.pause.*', endpoint: stub.url })).body;
+    const enable = async (body) => await request(h.base, 'POST', `/api/v1/subscriptions/${sub.id}/enable`, { token: media, body });
+    const disable = async () => await request(h.base, 'POST', `/api/v1/subscriptions/${sub.id}/disable`, { token: media });
+    const sent = () => stub.calls.map(c => c.body.event.event_id);
+    const [e1, e2, e3, e4, e5, e6] = ['a', 'b', 'c', 'd', 'e', 'f'].map(x => envelope('live', { event_type: `live.pause.${x}` }));
+    await publish(e1);
+    await h.worker.drain();
+    assert.strictEqual((await disable()).status, 200);
+    await disable();                                           // a second pause keeps the gap where the first one began
+    await publish(e2);
+    await publish(e3);
+    await publish(envelope('live', { event_type: 'live.elsewhere.x' }));
+    await h.worker.drain();
+    assert.deepStrictEqual(sent(), [e1.event_id], 'nothing is sent while paused');
+
+    assert.strictEqual((await enable({ missed: 'resend' })).status, 422, 'an unknown choice is refused');
+    const kept = await enable();
+    assert.strictEqual(kept.status, 200, kept.text);
+    assert.strictEqual(kept.body.enabled, true);
+    assert.deepStrictEqual(kept.body.missed, { action: 'kept', events: 2, complete: true }, 'a plain resume reports the gap and keeps it');
+    await publish(e4);
+    await h.worker.drain();
+    assert.deepStrictEqual(sent(), [e1.event_id, e4.event_id], 'a plain resume sends new events only');
+
+    const queued = await enable({ missed: 'deliver' });
+    assert.deepStrictEqual(queued.body.missed, { action: 'queued', events: 2, complete: true });
+    await h.worker.drain();
+    assert.deepStrictEqual(sent(), [e1.event_id, e4.event_id, e2.event_id, e3.event_id], 'the missed events, each id once');
+    assert.strictEqual((await enable({ missed: 'deliver' })).body.missed, null, 'the gap is closed: nothing is sent twice');
+    await h.worker.drain();
+    assert.strictEqual(stub.calls.length, 4);
+
+    await disable();
+    await publish(e5);
+    await publish(e6);
+    assert.deepStrictEqual((await enable({ missed: 'discard' })).body.missed, { action: 'discarded', events: 2, complete: true });
+    assert.strictEqual((await enable({ missed: 'deliver' })).body.missed, null, 'a discard is final');
+    await h.worker.drain();
+    assert.strictEqual(stub.calls.length, 4, 'discarded events are never sent');
+    await disable();
+    await stub.close();
+});
+
 t('priority classes: critical before important before low', async () => {
     const orders = [[], [], []];
     const stubs = [];

@@ -167,7 +167,13 @@ for (const [action, enabled] of [['disable', false], ['enable', true]]) {
     route('post', `/subscriptions/{id}/${action}`, {
         operationId: `${action}Subscription`, summary: `${enabled ? 'Enable' : 'Disable'} a subscription`, tags: ['subscriptions'], security: [...SERVICE, ...APP],
         parameters: [path('id', str({ pattern: '^sub_[0-9A-HJKMNP-TV-Z]{26}$' }))],
-        responses: { 200: json('The subscription', subscription), ...errors([401, 403, 404, 429]) },
+        ...(enabled ? {
+            description: 'The events published while it was paused: missed "keep" (default) counts them, "deliver" queues them once (at most 10000 a call), "discard" drops them.',
+            requestBody: body({ type: 'object', properties: { missed: { type: 'string', enum: ['keep', 'deliver', 'discard'] } } }, false),
+        } : {}),
+        responses: { 200: json('The subscription', enabled ? { allOf: [subscription, { type: 'object', properties: { missed: nullable('object', { properties: {
+            action: { type: 'string', enum: ['kept', 'queued', 'discarded'] }, events: integer({ minimum: 0 }), complete: { type: 'boolean' } } }) } }] } : subscription),
+        ...errors(enabled ? [401, 403, 404, 422, 429] : [401, 403, 404, 429]) },
     });
 }
 

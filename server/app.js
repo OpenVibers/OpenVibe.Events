@@ -143,7 +143,7 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
     // release.json, limits.json, metrics and the realtime stream above are never limited.
     const limits = createLimits({ config, clock, metrics, log, valkey });
     app.use(publishRouter({ config, store, auth, worker, realtime, limits, fabric: carriers }));
-    app.use(subscriptionsRouter({ config, store, auth, dnsLookup, limits }));
+    app.use(subscriptionsRouter({ config, store, auth, dnsLookup, limits, worker }));
     app.use(readRouter({ store, auth, worker, limits }));
     if (policies) app.use(policiesRouter({ policies, auth, limits }));
     if (planner) app.use(placementRouter({ planner, policies, auth, limits, store }));

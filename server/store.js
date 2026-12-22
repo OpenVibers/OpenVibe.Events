@@ -514,8 +514,14 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         return await getSubscription(id);
     }
 
+    // A paused subscription gets no fan-out, so a pause records where its gap starts (the earliest while one is open);
+    // resuming leaves the gap for resolveMissed. An enable never sends or drops the missed events by itself.
     async function setSubscriptionEnabled(id, enabled) {
-        await db.prepare('UPDATE subscriptions SET enabled = ?, updated_at = ? WHERE id = ?').run(enabled ? 1 : 0, clock.now(), id);
+        if (enabled) await db.prepare('UPDATE subscriptions SET enabled = 1, updated_at = ? WHERE id = ?').run(clock.now(), id);
+        else {
+            await db.prepare(`UPDATE subscriptions SET enabled = 0, updated_at = ?, missed_after_seq = CASE WHEN enabled = 1
+                THEN COALESCE(missed_after_seq, (SELECT value FROM sequences WHERE name = 'events')) ELSE missed_after_seq END WHERE id = ?`).run(clock.now(), id);
+        }
         return await getSubscription(id);
     }
 
@@ -690,10 +696,11 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
      * Queue (again) the given events for one subscription: reset to pending, attempt 0, due now.
      * Only retained events that match the subscription's topic are queued. Returns the count.
      */
+    const QUEUE_COLS = 'id, seq, priority, event_type, visibility, project_id, env, subject_type, subject_id, actor, payload';
     const requeue = async (sub, { fromSeq, eventIds, max = 10000 }) => await db.tx(async () => {
         const now = clock.now();
         let rows;
-        const cols = 'id, seq, priority, event_type, visibility, project_id, env, subject_type, subject_id, actor, payload';
+        const cols = QUEUE_COLS;
         if (Array.isArray(eventIds)) {
             const get = db.prepare(`SELECT ${cols} FROM events WHERE id = ?`);
             rows = (await Promise.all(eventIds.map(async id => await get.get(id)))).filter(Boolean);
@@ -703,11 +710,36 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         }
         // Replay never widens a subscription's scope (app scope, sandbox separation).
         rows = rows.filter(r => apps.deliverable(sub, r)).slice(0, max);
+        return await queueRows(sub, rows, now, false);
+    });
+
+    /**
+     * The events a paused subscription missed: after its missed_after_seq, matching it, still in the hot tier and with no
+     * delivery row for it. 'keep' only counts them; 'deliver' queues them (an existing row is never reset, so nothing
+     * already sent goes out twice); 'discard' closes the gap on purpose. At most `max` positions a call: a longer gap
+     * stays open after the last one looked at (complete: false). null when no gap is known.
+     */
+    const resolveMissed = async (sub, action, max = 10000) => await db.tx(async () => {
+        const gap = await db.prepare('SELECT missed_after_seq FROM subscriptions WHERE id = ? FOR UPDATE').get(sub.id);
+        if (!gap || gap.missed_after_seq == null) return null;
+        const raw = await db.prepare(`SELECT ${QUEUE_COLS} FROM events e WHERE seq > ? AND event_type ILIKE ? ESCAPE '\\'
+            AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.event_id = e.id AND d.subscription_id = ?) ORDER BY seq LIMIT ?`)
+            .all(gap.missed_after_seq, topics.toLike(sub.topic_pattern), sub.id, max);
+        const rows = raw.filter(r => apps.deliverable(sub, r));
+        const complete = raw.length < max;
+        if (action === 'keep') return { action: 'kept', events: rows.length, complete };
+        if (action === 'deliver') await queueRows(sub, rows, clock.now(), true);
+        const next = action === 'deliver' && !complete ? raw[raw.length - 1].seq : null;
+        await db.prepare('UPDATE subscriptions SET missed_after_seq = ? WHERE id = ?').run(next, sub.id);
+        return { action: action === 'deliver' ? 'queued' : 'discarded', events: rows.length, complete: action === 'discard' || complete };
+    });
+
+    async function queueRows(sub, rows, now, keepExisting) {
         // ordering_key is written on an insert only: a row that already exists keeps the key its first fan-out gave it.
         const up = db.prepare(`INSERT INTO deliveries (event_id, subscription_id, seq, priority, attempt, status, next_attempt_at, ordering_key, carrier, created_at, updated_at)
             VALUES (?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?)
-            ON CONFLICT(event_id, subscription_id) DO UPDATE SET status = 'pending', attempt = 0, next_attempt_at = excluded.next_attempt_at,
-                last_error = NULL, last_status = NULL, delivered_at = NULL, carrier = excluded.carrier, updated_at = excluded.updated_at`);
+            ON CONFLICT(event_id, subscription_id) ${keepExisting ? 'DO NOTHING' : `DO UPDATE SET status = 'pending', attempt = 0, next_attempt_at = excluded.next_attempt_at,
+                last_error = NULL, last_status = NULL, delivered_at = NULL, carrier = excluded.carrier, updated_at = excluded.updated_at`}`);
         for (const r of rows) {
             const envelope = { event_type: r.event_type, subject: { type: r.subject_type, id: r.subject_id }, actor: JSON.parse(r.actor), payload: JSON.parse(r.payload) };
             const resolved = policies ? await policies.resolve(r.event_type) : { policy: null };
@@ -721,7 +753,7 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
             await up.run(r.id, sub.id, r.seq, PRIORITY_RANK[r.priority], now, key, carrier, now, now);
         }
         return rows.length;
-    });
+    }
 
     // The counts by status walk every delivery (1.35M rows on 2026-11-08: 350 ms, 482k heap fetches on the index-only
     // scan) and were asked for every few seconds (the two metric gauges per scrape, the readiness check and its details,
@@ -866,7 +898,7 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
     return {
         db, insertBatch, redact, getEvent, resolvePolicy, revokedAt, lastSeq, oldestSeq, epoch, bumpEpoch, firstSeqSince, scan,
         createSubscription, getSubscription, listSubscriptions, listProjectSubscriptions, countSubscriptions, countProjectSubscriptions, setSubscriptionEnabled, rotateSubscriptionSecret,
-        claimDeliveries, claimDelivery, recordAttempt, getDelivery, listDeliveries, requeue, deliveryCounts,
+        claimDeliveries, claimDelivery, recordAttempt, getDelivery, listDeliveries, requeue, resolveMissed, deliveryCounts,
         getCheckpoint, setCheckpoint, prune, ping, usage, flushUsage,
     };
 }
