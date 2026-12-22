@@ -87,22 +87,28 @@ function section(name, rows, cap, shape = (r) => r) {
  * The person's part of an account export: the envelope of the events they caused and the events about them, in the
  * hot store and the replay tier, and the agent tasks they claimed. Each section is cut at the SDK's row limit; a
  * section that fails to read throws, so the export is retried instead of sent without it.
+ *
+ * The sections are read in one read-only REPEATABLE READ transaction, so every read sees the same snapshot. Under the
+ * default READ COMMITTED each statement had its own: a retention prune (store.js moveBatch) committing between the hot
+ * read and the replay read put the moved events in both files, and read the other way round in neither.
  */
 async function extraExport(db, subject, { rowLimit = ROW_LIMIT } = {}) {
     const cap = Number(rowLimit) || ROW_LIMIT;
     const envelope = (r) => Object.fromEntries(ENVELOPE.map((c) => [c, r[c] === undefined ? null : r[c]]));
-    const hot = await hotRows(db, subject, cap + 1);
-    const archived = await archivedRows(db, subject, cap + 1);
-    // Agent-bridge tasks this person claimed: ids and outcomes only, never payloads or result bodies
-    // (the publisher's record, as with event payloads above).
-    const tasks = await db.many(
-        `SELECT id, kind, status, revision, outcome, created_at, completed_at FROM agent_tasks
-         WHERE claimed_by = $1 ORDER BY created_at, id LIMIT ${cap + 1}`, [subject]);
-    return [
-        section('events.json', hot, cap),
-        section('events-replay.json', archived, cap, envelope),
-        section('agent-tasks.json', tasks, cap),
-    ].filter(Boolean);
+    return await db.tx(async (t) => {
+        const hot = await hotRows(t, subject, cap + 1);
+        const archived = await archivedRows(t, subject, cap + 1);
+        // Agent-bridge tasks this person claimed: ids and outcomes only, never payloads or result bodies
+        // (the publisher's record, as with event payloads above).
+        const tasks = await t.many(
+            `SELECT id, kind, status, revision, outcome, created_at, completed_at FROM agent_tasks
+             WHERE claimed_by = $1 ORDER BY created_at, id LIMIT ${cap + 1}`, [subject]);
+        return [
+            section('events.json', hot, cap),
+            section('events-replay.json', archived, cap, envelope),
+            section('agent-tasks.json', tasks, cap),
+        ].filter(Boolean);
+    }, { isolation: 'repeatable read', readOnly: true });
 }
 
 /** Turn the person's events into tombstones, as a redaction does: the payload goes, the actor becomes the producer. */

@@ -6,17 +6,23 @@
  * Below or exactly at the limit nothing is marked. Ties on time are broken by the record id, so the cut is stable.
  * An empty section has no file and is not marked; a section that fails to read fails the part (nothing is sent), so
  * Events redelivers instead of the person getting an export that silently lacks that file. Synthetic rows only.
+ *
+ * The sections come from one snapshot: an ordinary retention prune (hot → replay) committing between the two tier reads,
+ * whichever tier is read first, leaves each event in exactly one file, never in both and never in neither.
  */
 const assert = require('assert');
 const { testDb } = require('./db');
 const { create } = require('../server/account-data');
 const archive = require('../server/archive');
+const { createStore } = require('../server/store');
 
 const LIMIT = 5000;
 const AT = 'usr_01JZ0000000000000000000AT0';     // exactly 5,000 in each section
 const OVER = 'usr_01JZ0000000000000000000VR0';   // 5,001 in each section
 const UNDER = 'usr_01JZ0000000000000000000ND0';  // a few hot and replay rows, no tasks
 const OTHER = 'usr_01JZ0000000000000000000TH0';  // someone else, newer than everyone
+const ROLL = 'usr_01JZ0000000000000000000RL0';   // hot rows a retention prune moves to the replay tier
+const DAY = 86400000;
 
 let seq = 0;
 const actorOf = (id) => JSON.stringify({ type: 'user', id });
@@ -67,6 +73,52 @@ async function tasks(db, prefix, who, n) {
 
 const file = (part, name) => part.files.find((f) => f.name === name);
 const ids = (f) => f.content.map((r) => r.id);
+
+/** `db` with `before(sql)` awaited ahead of every read, on the plain handle and inside a transaction alike. */
+function intercept(db, before) {
+    const wrap = (h) => {
+        const w = Object.create(h);
+        w.many = async (sql, params) => { await before(sql); return await h.many(sql, params); };
+        return w;
+    };
+    const w = wrap(db);
+    w.tx = (fn, opts) => db.tx((t) => fn(wrap(t)), opts);
+    return w;
+}
+
+/** The tier a statement reads: the hot store or the replay tier. */
+const tierOf = (sql) => (/FROM events_archive\b/.test(sql) ? 'replay' : /FROM events\b/.test(sql) ? 'hot' : null);
+
+/**
+ * Export ROLL's part while an ordinary retention prune (store.prune, moveBatch: hot rows older than 30 days into the
+ * replay tier) commits `when`: 'before' the export, 'between' its two tier reads (whichever tier is read first) or
+ * 'after' it. Returns the part, once the prune has finished.
+ */
+async function exportAcrossRollover(db, when) {
+    await db.exec('DELETE FROM events');
+    await db.exec('DELETE FROM events_archive');
+    await hot(db, 'evt_rlo_', ROLL, 3, () => 100);    // due: the prune moves these
+    await hot(db, 'evt_rln_', ROLL, 2, () => 9000);   // stay hot
+    await replay(db, 'evt_rla_', ROLL, 2, { at: 50 });
+    const store = createStore(db);
+    // Outside the export's transaction, as the prune timer runs it.
+    const roll = () => db.detached(() => store.prune({ retentionDays: 30, replayRetentionDays: 365, now: 30 * DAY + 200 }));
+    let moving = when === 'before' ? await roll() : null;
+    let first = null;
+    const seen = intercept(db, async (sql) => {
+        const tier = tierOf(sql);
+        if (!tier || moving || when === 'after') return;
+        if (!first || tier === first) { first = first || tier; return; }
+        moving = roll();
+        // PostgreSQL: the prune commits on its own connection before the next read. PGlite has one connection, so a
+        // prune started inside the export's transaction waits for it to end; awaiting it there would never finish.
+        if (db.store !== 'pglite' || !db.inTransaction()) await moving;
+    });
+    const part = await create({ db: seen }).exportPart(ROLL);
+    if (!moving) moving = roll();
+    await moving;
+    return part;
+}
 
 (async () => {
     const d = await testDb();
@@ -126,8 +178,7 @@ const ids = (f) => f.content.map((r) => r.id);
         console.log('  ✓ below the limit: every row, newest first, an empty section left out');
 
         // A section that fails to read fails the part: nothing is sent and nothing is guessed cut; Events redelivers.
-        const failing = Object.create(d.db);
-        failing.many = (sql, params) => (/events_archive/.test(sql) ? Promise.reject(new Error('replay tier unreachable')) : d.db.many(sql, params));
+        const failing = intercept(d.db, async (sql) => { if (/events_archive/.test(sql)) throw new Error('replay tier unreachable'); });
         const broken = create({ db: failing });
         await assert.rejects(() => broken.exportPart(UNDER), /replay tier unreachable/);
         const sent = [];
@@ -141,4 +192,28 @@ const ids = (f) => f.content.map((r) => r.id);
         assert.deepStrictEqual(sent[0].body.files.map((f) => f.name).sort(), ['events-replay.json', 'events.json']);
         console.log('  ✓ a failed section fails the part instead of leaving a file out');
     } finally { await d.close(); }
+
+    // A retention prune moving the person's hot rows to the replay tier while the export reads: one snapshot, so each
+    // event is in exactly one file, whether the prune commits before, between or after the tier reads.
+    const r = await testDb();
+    try {
+        const all = ['evt_rla_00001', 'evt_rla_00002', 'evt_rln_00001', 'evt_rln_00002', 'evt_rlo_00001', 'evt_rlo_00002', 'evt_rlo_00003'];
+        const due = ['evt_rlo_00001', 'evt_rlo_00002', 'evt_rlo_00003'];
+        for (const when of ['before', 'between', 'after']) {
+            const part = await exportAcrossRollover(r.db, when);
+            const hotIds = ids(file(part, 'events.json'));
+            const replayIds = ids(file(part, 'events-replay.json'));
+            const both = hotIds.filter((id) => replayIds.includes(id));
+            assert.deepStrictEqual(both, [], `${when}: no event in both files`);
+            assert.deepStrictEqual([...hotIds, ...replayIds].sort(), all, `${when}: every event of the person, once`);
+            const inHot = due.filter((id) => hotIds.includes(id));
+            assert.ok(inHot.length === 0 || inHot.length === due.length, `${when}: the moved events come from one snapshot, not split`);
+            if (when === 'before') assert.strictEqual(inHot.length, 0, 'moved before the reads: in the replay file');
+            if (when === 'after') assert.strictEqual(inHot.length, due.length, 'moved after the reads: in the hot file');
+            assert.deepStrictEqual(part.truncated, []);
+            const now = (await r.db.many("SELECT id FROM events_archive WHERE id LIKE 'evt_rlo_%' ORDER BY id")).map((x) => x.id);
+            assert.deepStrictEqual(now, due, `${when}: the prune did move the due rows`);
+        }
+        console.log('  ✓ a hot → replay rollover during the export: each event in exactly one file');
+    } finally { await r.close(); }
 })().catch((err) => { console.error(err); process.exit(1); });
