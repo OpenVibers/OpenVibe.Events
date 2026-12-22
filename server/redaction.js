@@ -92,16 +92,39 @@ function isTombstonePayload(payload) {
     return keys.length === 3 && keys.includes('redacted_at') && keys.includes('redacted_by');
 }
 
+/** Is `payload` (parsed) of `row` a recognized tombstone: exactly a tombstone payload, on a row not known to be live? */
+function isRecognizedTombstone(row, payload) {
+    if (row && row.redacted_at === null) return false;
+    return isTombstonePayload(payload);
+}
+
 /**
  * The payload of a stored row as it may leave Events (read, realtime, replay, delivery): a tombstone
  * still carrying an older erasure marker goes out without the erased person. A row known not to be
  * redacted, or any payload that is not exactly a tombstone, is returned untouched.
  */
 function outboundPayload(row, payload) {
-    if (row && row.redacted_at === null) return payload;
-    if (!isTombstonePayload(payload)) return payload;
+    if (!isRecognizedTombstone(row, payload)) return payload;
     const by = publicRedactedBy(payload.redacted_by);
     return by === payload.redacted_by ? payload : { ...payload, redacted_by: by };
+}
+
+/**
+ * The envelope subject of a stored row as it may leave Events, for the same paths as outboundPayload: when a
+ * recognized tombstone's older erasure marker (`account-deletion:<subject>`) names the row's own user subject, the
+ * subject goes out as the producer ({type:'service', id: source}), as the stored erasure sweep
+ * (account-data.erasedRow) leaves it. Live rows, look-alike payloads, producer tombstones and a marker naming someone
+ * other than the subject keep their subject.
+ */
+function outboundSubject(row, payload) {
+    const subject = { type: row.subject_type, id: row.subject_id };
+    if (row.subject_revision != null) subject.revision = row.subject_revision;
+    if (row.subject_type !== 'user' || !isRecognizedTombstone(row, payload)) return subject;
+    const by = payload.redacted_by;
+    if (typeof by !== 'string' || by !== OLD_ERASURE_PREFIX + row.subject_id) return subject;
+    const out = { type: 'service', id: row.source };
+    if (row.subject_revision != null) out.revision = row.subject_revision;
+    return out;
 }
 
 /** Column values that turn `row` into a tombstone. */
@@ -117,4 +140,4 @@ function tombstone(row, { by, at }) {
     };
 }
 
-module.exports = { parseDirective, sameOwner, tombstone, tombstoneActor, publicRedactedBy, isTombstonePayload, outboundPayload, ERASURE_MARKER, OLD_ERASURE_PREFIX, MAX_IDS };
+module.exports = { parseDirective, sameOwner, tombstone, tombstoneActor, publicRedactedBy, isTombstonePayload, outboundPayload, outboundSubject, ERASURE_MARKER, OLD_ERASURE_PREFIX, MAX_IDS };

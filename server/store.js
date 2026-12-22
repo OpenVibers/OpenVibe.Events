@@ -80,8 +80,7 @@ class StoreError extends Error {
 
 /** Stored row -> the envelope exactly as consumers see it. */
 function rowToEnvelope(row) {
-    const subject = { type: row.subject_type, id: row.subject_id };
-    if (row.subject_revision != null) subject.revision = row.subject_revision;
+    const stored = JSON.parse(row.payload);
     return {
         event_id: row.id,
         trace_id: row.trace_id,
@@ -92,9 +91,10 @@ function rowToEnvelope(row) {
         timestamp: row.occurred_at,
         priority: row.priority,
         visibility: row.visibility,
-        subject,
-        // A tombstone left by an older account erasure named the person in redacted_by: never sent.
-        payload: redaction.outboundPayload(row, JSON.parse(row.payload)),
+        // A tombstone left by an older account erasure named the person in redacted_by, and kept them as its
+        // subject when the event was about them: neither is sent.
+        subject: redaction.outboundSubject(row, stored),
+        payload: redaction.outboundPayload(row, stored),
     };
 }
 

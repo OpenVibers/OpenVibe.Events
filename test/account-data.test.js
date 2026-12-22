@@ -98,15 +98,48 @@ async function snapshot(db, ids) {
 
         // Outbound (read, realtime, delivery, replay all build the envelope with rowToEnvelope): a tombstone with an
         // older marker never leaves with the person in it, before any erasure rewrites the stored row.
-        const oldHot = (await d.db.many('SELECT * FROM events WHERE id = $1', ['evt_01JZ0000000000000000000AAN']))[0];
-        assert.strictEqual(rowToEnvelope(oldHot).payload.redacted_by, 'account-deletion', 'an older marker is stripped on the way out');
-        assert.ok(!JSON.stringify(rowToEnvelope(oldHot).payload).includes(C), 'the outbound tombstone does not name the erased person');
-        const oldCold = archive.unpack((await d.db.many('SELECT * FROM events_archive WHERE id = $1', ['evt_01JZ0000000000000000000AAQ']))[0]);
-        assert.strictEqual(rowToEnvelope(oldCold).payload.redacted_by, 'account-deletion', 'and on the replay tier\'s way out');
-        const live = (await d.db.many('SELECT * FROM events WHERE id = $1', ['evt_01JZ0000000000000000000AAU']))[0];
+        // The whole envelope is checked, not only the payload: the subject of an older-marker tombstone about Cy is
+        // sent as the producer, exactly as the stored sweep (erasedRow) leaves it.
+        const hotRow = async (id) => (await d.db.many('SELECT * FROM events WHERE id = $1', [id]))[0];
+        const coldRow = async (id) => archive.unpack((await d.db.many('SELECT * FROM events_archive WHERE id = $1', [id]))[0]);
+        const outTombstone = (id, subject, by) => ({
+            event_id: id, trace_id: 'trace-1', event_type: 'chat.message.created', version: 1, source: 'chat',
+            actor: { type: 'service', id: 'chat' }, timestamp: '2026-10-01T00:00:00.000Z', priority: 'important', visibility: 'internal',
+            subject, payload: { redacted: true, redacted_at: new Date(T).toISOString(), redacted_by: by },
+        });
+        const oldHot = await hotRow('evt_01JZ0000000000000000000AAN');
+        assert.deepStrictEqual(rowToEnvelope(oldHot), outTombstone('evt_01JZ0000000000000000000AAN', { type: 'service', id: 'chat' }, 'account-deletion'),
+            'an older-marker tombstone about the erased person goes out without them: marker stripped, subject the producer');
+        assert.ok(!JSON.stringify(rowToEnvelope(oldHot)).includes(C), 'the outbound envelope does not name the erased person anywhere');
+        const oldCold = await coldRow('evt_01JZ0000000000000000000AAQ');
+        assert.deepStrictEqual(rowToEnvelope(oldCold), outTombstone('evt_01JZ0000000000000000000AAQ', { type: 'service', id: 'chat' }, 'account-deletion'),
+            'and on the replay tier\'s way out');
+        assert.ok(!JSON.stringify(rowToEnvelope(oldCold)).includes(C), 'the outbound replay envelope does not name the erased person anywhere');
+        // An older marker naming Ada on a tombstone about a message: the marker goes, the message subject stays.
+        assert.deepStrictEqual(rowToEnvelope(await hotRow('evt_01JZ0000000000000000000AAM')),
+            outTombstone('evt_01JZ0000000000000000000AAM', { type: 'chat_message', id: 'cm_9' }, 'account-deletion'), 'a subject that is not the person stays');
+        assert.deepStrictEqual(rowToEnvelope(await coldRow('evt_01JZ0000000000000000000AAP')),
+            outTombstone('evt_01JZ0000000000000000000AAP', { type: 'chat_message', id: 'cm_8' }, 'account-deletion'), 'in the replay tier too');
+        const live = await hotRow('evt_01JZ0000000000000000000AAU');
         assert.deepStrictEqual(rowToEnvelope(live).payload, JSON.parse(live.payload), 'a payload that is not a tombstone goes out untouched');
-        const producer = (await d.db.many('SELECT * FROM events WHERE id = $1', ['evt_01JZ0000000000000000000AAS']))[0];
+        assert.deepStrictEqual(rowToEnvelope(live).subject, { type: 'chat_message', id: 'cm_7' }, 'and keeps its subject');
+        const producer = await hotRow('evt_01JZ0000000000000000000AAS');
         assert.deepStrictEqual(rowToEnvelope(producer).payload, JSON.parse(producer.payload), 'a producer tombstone goes out untouched');
+        assert.deepStrictEqual(rowToEnvelope(producer).subject, { type: 'chat_message', id: 'cm_5' }, 'subject included');
+        // A producer tombstone about Ada is not an erasure: until her erasure it goes out as stored, subject included.
+        assert.deepStrictEqual(rowToEnvelope(await hotRow('evt_01JZ0000000000000000000AAJ')),
+            outTombstone('evt_01JZ0000000000000000000AAJ', { type: 'user', id: A }, 'evt_01JZ0000000000000000000ZZZ'), 'a producer tombstone keeps its subject');
+        assert.deepStrictEqual(rowToEnvelope(await coldRow('evt_01JZ0000000000000000000AAK')),
+            outTombstone('evt_01JZ0000000000000000000AAK', { type: 'user', id: A }, 'evt_01JZ0000000000000000000ZZZ'), 'in the replay tier too');
+        // A live event about Cy whose payload merely looks like her older marker is not a tombstone: it keeps her.
+        await insertEvent(d.db, { id: 'evt_01JZ0000000000000000000AAV', actor: { type: 'service', id: 'chat' }, subjectType: 'user', subjectId: C,
+            payload: JSON.stringify({ redacted: true, redacted_at: 'x', redacted_by: `account-deletion:${C}` }) });
+        assert.deepStrictEqual(rowToEnvelope(await hotRow('evt_01JZ0000000000000000000AAV')).subject, { type: 'user', id: C }, 'a live look-alike keeps its subject');
+        // An older marker naming someone other than the user subject leaves the subject alone (only its own person goes).
+        await insertEvent(d.db, { id: 'evt_01JZ0000000000000000000AAW', actor: { type: 'service', id: 'chat' }, subjectType: 'user', subjectId: B,
+            payload: oldTombstone(C, T), redactedAt: T, redactedBy: `account-deletion:${C}` });
+        assert.deepStrictEqual(rowToEnvelope(await hotRow('evt_01JZ0000000000000000000AAW')),
+            outTombstone('evt_01JZ0000000000000000000AAW', { type: 'user', id: B }, 'account-deletion'), 'a marker naming another person does not scrub this subject');
 
         const part = await accountData.exportPart(A);
         const file = part.files.find((f) => f.name === 'events.json');

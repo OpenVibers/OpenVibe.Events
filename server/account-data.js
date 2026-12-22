@@ -17,7 +17,7 @@
  *            replay and delivery of the tombstone, so it never names the person. Tombstones of earlier erasures that
  *            wrote `account-deletion:<subject>` (older markers) are finished on the next erasure in both tiers — marker
  *            stripped, a subject that is the person named in it scrubbed — and the outbound envelope strips such a
- *            marker meanwhile (redaction.outboundPayload).
+ *            marker and scrubs such a subject meanwhile (redaction.outboundPayload, redaction.outboundSubject).
  *
  * Telemetry samples that name a person are covered by the SDK itself (telemetry.json, then subject NULL).
  */
