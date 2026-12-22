@@ -114,6 +114,53 @@ t('progress renews the lease; submit needs the exact revision and publishes once
     assert.strictEqual(read.body.result_body, 'PR #1');
 });
 
+t('a repeated verdict with a different request_id is refused as already_submitted with the stored outcome', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const wA = serviceToken('verdict-a', ['events.agents.work']);
+        const wB = serviceToken('verdict-b', ['events.agents.work']);
+        const enq = await enqueue('verdict', { n: 1 }, 'verdict-enq');
+        const claimed = (await call(wA, 'claim_tasks', { limit: 1 })).structuredContent.tasks[0];
+        assert.strictEqual(claimed.task_id, enq.body.task_id);
+        const submit = {
+            claim_token: claimed.claim_token, revision: 1, outcome: 'completed', body: 'original result',
+            evidence: { model: 'm', effort: 'high', run_ref: 'run-1' }, request_id: 'verdict-submit-1',
+        };
+        const first = await call(wA, 'submit_result', submit);
+        assert.deepStrictEqual(first.structuredContent, { task_id: claimed.task_id, status: 'completed', revision: 1 });
+        const completed = async () => await h.store.db.prepare(`SELECT payload FROM events WHERE event_type = 'agents.task.completed'`).all();
+        assert.strictEqual((await completed()).length, 1, 'published once');
+        // Replaying the same request_id answers the stored result and publishes nothing.
+        const replay = await call(wA, 'submit_result', submit);
+        assert.deepStrictEqual(replay.structuredContent, first.structuredContent, 'same request_id replays');
+        assert.strictEqual((await completed()).length, 1, 'replay publishes nothing');
+        // A different request_id on the finished task, even with another outcome and body, is refused
+        // with the stored outcome and never counts or publishes the second verdict.
+        const refused = await call(wA, 'submit_result', {
+            ...submit, request_id: 'verdict-submit-2', outcome: 'unverified', body: 'changed result',
+            evidence: { model: 'm2', effort: 'low', run_ref: 'run-2' },
+        });
+        assert.strictEqual(refused.isError, true, JSON.stringify(refused));
+        assert.strictEqual(refused.structuredContent.error, 'already_submitted');
+        assert.strictEqual(refused.structuredContent.task_id, claimed.task_id);
+        assert.strictEqual(refused.structuredContent.status, 'completed', 'stored status is returned, not the new outcome');
+        assert.strictEqual(refused.structuredContent.outcome, 'completed');
+        assert.strictEqual(refused.structuredContent.revision, 1);
+        assert.strictEqual((await completed()).length, 1, 'refused resubmit publishes nothing');
+        const read = await request(h.base, 'GET', `/internal/agent-tasks/${claimed.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.status, 'completed');
+        assert.strictEqual(read.body.result_body, 'original result');
+        // A finished token still belongs to its own worker only.
+        assert.strictEqual(toolErr(await call(wB, 'submit_result', {
+            ...submit, claim_token: claimed.claim_token, request_id: 'verdict-other',
+        })), 'wrong_worker');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('at most 6 active leases per worker', async () => {
     const w2 = serviceToken('dot2', ['events.agents.work']);
     for (let i = 0; i < 8; i++) await enqueue('bulk', { i }, `bulk-${i}`);

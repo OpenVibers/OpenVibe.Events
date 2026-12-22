@@ -18,7 +18,10 @@
  * (another worker presenting the token is refused); claims are idempotent by batch_id (a replay
  * rotates the batch's tokens and returns the same tasks still leased — the old tokens die);
  * submit/progress are idempotent by request_id (per worker, the stored answer replays and nothing
- * is published twice); enqueues are idempotent on their request_id. Claim tokens are stored hashed.
+ * is published twice); enqueues are idempotent on their request_id. A finished task refuses a
+ * different request_id as already_submitted with its stored outcome, never counting the verdict
+ * twice (its finished claim token hash is kept only to answer that refusal). Claim tokens are
+ * stored hashed.
  * One owner per piece of work (plan card 28): a task may carry a scope_key, `<repo>:<branch>`;
  * while one live claim holds a key, no other task with that key is handed out — not to another
  * worker, not twice in one batch. Finishing or an expired lease frees the key; a unique index on
@@ -50,9 +53,10 @@ const OUTCOMES = ['completed', 'unverified', 'blocked'];
 const PROTOCOL_VERSION = '2024-11-05';
 
 class ToolError extends Error {
-    constructor(code, message) {
+    constructor(code, message, details = null) {
         super(message);
         this.code = code;
+        this.details = details;
     }
 }
 
@@ -117,7 +121,7 @@ const TOOLS = [
     },
     {
         name: 'submit_result',
-        description: 'Submit the terminal result for a claimed task: exact revision, outcome completed|unverified|blocked, a body, and evidence {model, effort, run_ref} from the run. Optional request_id makes the call idempotent.',
+        description: 'Submit the terminal result for a claimed task: exact revision, outcome completed|unverified|blocked, a body, and evidence {model, effort, run_ref} from the run. Optional request_id makes the call idempotent; a finished task refuses a different request_id as already_submitted with its stored outcome.',
         inputSchema: {
             type: 'object', additionalProperties: false, required: ['claim_token', 'revision', 'outcome', 'body', 'evidence'],
             properties: {
@@ -169,7 +173,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         expireOne: db.prepare(`UPDATE agent_tasks SET status = 'queued', claimed_by = NULL, claim_token_hash = NULL,
             lease_expires_at = NULL, updated_at = ? WHERE id = ? AND status = 'claimed'`),
         finish: db.prepare(`UPDATE agent_tasks SET status = ?, outcome = ?, result_body = ?, evidence = ?,
-            claim_token_hash = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE id = ?`),
+            lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE id = ?`),
         batchById: db.prepare(`SELECT * FROM agent_batches WHERE batch_id = ?`),
         batchMine: db.prepare(`SELECT * FROM agent_batches WHERE worker = ? AND batch_id = ?`),
         batchAdd: db.prepare(`INSERT INTO agent_batches (worker, batch_id, task_ids, created_at) VALUES (?, ?, ?, ?)`),
@@ -228,10 +232,19 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
     }
 
     /** The row behind a claim token, with the holder and lease rules applied. `t` is a transaction handle's db. */
-    async function claimedRow(worker, token) {
+    async function claimedRow(worker, token, { submit = false } = {}) {
         const row = await q.byToken.get(hashToken(token || ''));
         if (!row) throw new ToolError('claim_not_found', 'no live claim holds that token');
         if (row.claimed_by !== worker) throw new ToolError('wrong_worker', 'that claim belongs to another worker');
+        if (submit && OUTCOMES.includes(row.status)) {
+            const outcome = row.outcome || row.status;
+            throw new ToolError('already_submitted', `the task already finished with outcome ${outcome}`, {
+                task_id: row.id,
+                status: outcome,
+                outcome,
+                revision: Number(row.revision),
+            });
+        }
         if (row.status !== 'claimed') throw new ToolError('not_claimed', `the task is ${row.status}, not claimed`);
         if (row.lease_expires_at == null || Number(row.lease_expires_at) <= now()) {
             await q.expireOne.run(now(), row.id);
@@ -376,7 +389,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         const replay = await replayOf(worker, requestId);
         if (replay) return replay;
         const finished = await db.tx(async () => {
-            const row = await claimedRow(worker, args.claim_token);
+            const row = await claimedRow(worker, args.claim_token, { submit: true });
             if (Number(row.revision) !== args.revision) {
                 throw new ToolError('revision_mismatch', `the task is at revision ${Number(row.revision)}, not ${args.revision}`);
             }
@@ -441,7 +454,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
                 if (isNotification) return null;
                 return rpcResult(id, {
                     content: [{ type: 'text', text: `${err.code}: ${err.message}` }],
-                    structuredContent: { ok: false, error: err.code, message: err.message },
+                    structuredContent: { ok: false, error: err.code, message: err.message, ...(err.details || {}) },
                     isError: true,
                 });
             }
