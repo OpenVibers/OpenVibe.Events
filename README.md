@@ -49,7 +49,7 @@ These four are `internal` in `openvibe-contracts` (never granted to developer ap
 
 Sandbox tokens (`env: sandbox`, developer apps only) are accepted only on the developer-app routes; every other route answers `401 token.sandbox_refused`. App tokens are never judged on a first-party capability: an app token on an operator route is a `403`.
 
-The agent task bridge at `/mcp/agents` has its own worker credential, separate from the JSON API tokens: either a first-party OpenVibe.Network service token holding `events.agents.work` (developer-app tokens are never workers), or the scoped OAuth token for `client_id` `dot` with the `agents.tasks` scope. The loopback enqueue side `/internal/agent-tasks` takes a service token holding `events.agents.enqueue` only. An enqueued task may name a `scope_key`, a string `<repo>:<branch>` (a GitHub repository name, folded to lower case, one colon, then a git branch name; anything else is `400 agents.invalid_scope_key`): while one live claim holds that key, no other task with it is handed out, so a branch has one worker at a time, and the key's tasks go out oldest first without holding back other keys' work; a submitted or expired claim frees it.
+The agent task bridge at `/mcp/agents` has its own worker credential, separate from the JSON API tokens: either a first-party OpenVibe.Network service token holding `events.agents.work` (developer-app tokens are never workers), or the scoped OAuth token for `client_id` `dot` with the `agents.tasks` scope. The loopback enqueue side `/internal/agent-tasks` takes a service token holding `events.agents.enqueue` only. An enqueued task may name a `scope_key`, a string `<repo>:<branch>` (a GitHub repository name, folded to lower case, one colon, then a git branch name; anything else is `400 agents.invalid_scope_key`): while one live claim holds that key, no other task with it is handed out, so a branch has one worker at a time, and the key's tasks go out oldest first without holding back other keys' work; a submitted or expired lease frees it. Each task keeps an append-only state log: queued is recorded at enqueue with the optional enqueue `source` (default `enqueue`) and `head_sha`, and `POST /internal/agent-tasks/:id/states` records a real source's `{ state: built|imported|merged|deployed, source, head_sha }` (exact 40- or 64-character commit) as a separate row; a repeated receipt at the same state, source and commit is stored once, earlier rows never change, and `GET /internal/agent-tasks/:id` returns the ordered `state_log`.
 
 Errors are RFC 9457 problem+json (`openvibe-contracts` `http.problem`) with a stable `code`.
 
@@ -472,7 +472,7 @@ implemented service.
 Part of the [OpenVibe network](https://openvibe.network). Built in the open by [OpenVibers](https://github.com/OpenVibers).
 
 <!-- versions:start -->
-- openvibe-contracts: v0.485.0
-- openvibe-sdk: v0.234.0
+- openvibe-contracts: v0.487.0
+- openvibe-sdk: v0.236.0
 - openvibe-shared: v4.487.0
 <!-- versions:end -->
