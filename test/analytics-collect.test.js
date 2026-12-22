@@ -84,5 +84,18 @@ async function serve(collector) {
     const c = await serve(broken);
     assert.strictEqual((await fetch(`${c.base}/ping`)).status, 200, 'misconfigured collector still serves');
     c.server.close();
-    console.log('analytics-collect: enabled posts one hashed event with the ingest token; realtime skipped; unset and misconfigured stay inert');
+
+    const noOauthWarns = [];
+    const noOauth = createAnalyticsCollect({
+        config: { analytics: { ingestUrl: INGEST, visitorKey: KEY }, oauth: { clientId: 'events', clientSecret: '' }, networkInternalUrl: 'http://127.0.0.1:9' },
+        fetchImpl, log: { warn: (m) => noOauthWarns.push(m) },
+    });
+    assert.strictEqual(noOauth.enabled, false, 'missing OAuth client secret disables the collector');
+    assert.match(noOauthWarns.join('\n'), /OV_OAUTH_CLIENT_SECRET/, 'missing OAuth credentials are warned before mounting');
+    const d = await serve(noOauth);
+    assert.strictEqual((await fetch(`${d.base}/ping`)).status, 200, 'no-OAuth collector stays inert and serves');
+    await noOauth.flush();
+    assert.strictEqual(sent.length, 1, 'no-OAuth collector posts nothing');
+    d.server.close();
+    console.log('analytics-collect: enabled posts one hashed event with the ingest token; realtime skipped; unset, missing key, missing OAuth stay inert');
 })().catch((err) => { console.error(err); process.exit(1); });

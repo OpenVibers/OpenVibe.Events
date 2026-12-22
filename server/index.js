@@ -179,6 +179,7 @@ async function start({
         policies.stop();
         await carriers.stop().catch(() => {});
         realtime.stop();
+        await analyticsCollect.stop();
         keys.stop();
         await worker.stop();
         if (server) {
@@ -189,7 +190,7 @@ async function start({
         if (!givenDb) await db.close();
     }
 
-    return { config, db, store, keys, keyLoaded, auth, worker, realtime, metrics, app, server, policies, carriers, planner, valkey, close, prune, firstPrune, flushUsage, billing };
+    return { config, db, store, keys, keyLoaded, auth, worker, realtime, metrics, app, server, policies, carriers, planner, valkey, analyticsCollect, close, prune, firstPrune, flushUsage, billing };
 }
 
 if (require.main === module) {
@@ -202,7 +203,7 @@ if (require.main === module) {
         // class each minute, stored in this service's telemetry_samples table; rows older than 14 days go daily.
         telemetry.init({ service: 'events', sink: createPgTelemetrySink({ db: handles.db, log: console }), skipPrefixes: ['/shared'], intervalMs: 60_000 });
         const telemetryRetention = startTelemetryRetention({ db: handles.db, log: console, olderThanDays: 14 });
-        gracefulStop({ name: 'events', server: handles.server, handles, drainMs: 8000, deadlineMs: 10000, stop: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); await analyticsCollect.stop(); }] });
+        gracefulStop({ name: 'events', server: handles.server, handles, drainMs: 8000, deadlineMs: 10000, stop: [async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); }] });
     }).catch((err) => {
         console.error(`[events] failed to start: ${err.stack || err}`);
         process.exit(1);
