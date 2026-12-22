@@ -47,4 +47,21 @@ for (const src of Object.keys(table)) {
     const exactOnly = load({ EVENTS_SOURCE_PREFIXES: envMap({ media: ['views.milestone'] }) });
     assert.deepStrictEqual(exactOnly.sourcePrefixes.media, [], 'exact-only source keeps an empty prefix list, not its whole namespace');
 }
+{
+    // Every namespace the pinned Contracts registers is reserved from the shared prefixes, default source or not
+    // (events.* is Events' own, git.* and studio.* are not default sources, views.* holds media's exact grant);
+    // the network's own families stay legitimate aliases.
+    const reserved = [...new Set([...manifests.map((m) => namespaceOf(m.id || m.service)), 'events', 'views'])];
+    for (const ns of reserved) {
+        if (shared.includes(ns)) continue;
+        assert.throws(() => load({ EVENTS_SHARED_PREFIXES: `${ns}.` }), /not to the network/, `"${ns}." is registered in Contracts and stays reserved`);
+    }
+    assert.ok(manifests.some((m) => (m.id || m.service) === 'events') && !DEFAULT_SOURCES.includes('events'), 'events is registered but not a default source');
+    assert.throws(() => load({ EVENTS_SHARED_PREFIXES: 'provider.,events.' }), /"events\." belongs to source "events"/, 'events.* cannot be shared');
+    assert.throws(() => load({ EVENTS_SHARED_PREFIXES: 'views.' }), /views\.milestone/, 'views.* holds media\'s exact grant');
+    assert.throws(() => load({ EVENTS_SHARED_PREFIXES: 'mediahub.' }), /not to the network/, 'a hyphenated source id reserves its namespace');
+    for (const alias of DEFAULT_SHARED_PREFIXES) assert.deepStrictEqual(load({ EVENTS_SHARED_PREFIXES: alias }).sharedPrefixes, [alias], `${alias} stays a legitimate alias`);
+    assert.deepStrictEqual(load({}).sharedPrefixes, DEFAULT_SHARED_PREFIXES, 'the defaults still load');
+    assert.deepStrictEqual(load({ EVENTS_SHARED_PREFIXES: 'provider.,storage.' }).sharedPrefixes, ['provider.', 'storage.'], 'an unregistered namespace may still be shared');
+}
 console.log(`sources cover producers: ${producers.length} producers, all allowed`);

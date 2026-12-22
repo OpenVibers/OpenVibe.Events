@@ -42,6 +42,29 @@ function declaredForeignTypes() {
     return out;
 }
 const DECLARED_FOREIGN_TYPES = declaredForeignTypes();
+/**
+ * Every namespace the pinned Contracts registers, with who holds it: each service manifest's own namespace
+ * (events, git, studio, ... whether or not it is a default source here) and the namespace of each foreign
+ * type a manifest declares (views, held by media's exact views.milestone grant). A shared prefix may claim
+ * none of them. The network's own families (DEFAULT_SHARED_PREFIXES: share.* that Network publishes, the
+ * agent.* and agents.* agent namespaces) appear only as declared foreign types and stay legitimate aliases.
+ */
+function registeredNamespaces(aliases) {
+    const out = new Map();
+    let manifests = [];
+    try { manifests = contracts.services.manifests || []; } catch { /* no manifest */ }
+    for (const m of manifests) {
+        const id = m && (m.id || m.service);
+        if (id) out.set(namespaceOf(id), `source "${id}"`);
+    }
+    for (const [id, types] of DECLARED_FOREIGN_TYPES) {
+        for (const t of types) {
+            const ns = t.split('.')[0];
+            if (!out.has(ns) && !aliases.includes(`${ns}.`)) out.set(ns, `the exact ${t} grant of source "${id}"`);
+        }
+    }
+    return out;
+}
 const declaredFor = (source) => DECLARED_FOREIGN_TYPES.get(source) || new Set();
 // The producer's own namespace is a prefix; a declared foreign type is allowed as that EXACT type
 // only (sourceExactTypes at publish), never as a prefix into its owner's namespace.
@@ -116,6 +139,7 @@ const DEFAULT_SOURCES = ['live', 'media', 'network', 'community', 'chat', 'openr
  * replaces the default.
  */
 const DEFAULT_SHARED_PREFIXES = ['provider.', 'share.', 'agent.', 'agents.'];
+const REGISTERED_NAMESPACES = registeredNamespaces(DEFAULT_SHARED_PREFIXES);
 
 
 function sourcePrefixes(env) {
@@ -160,6 +184,10 @@ function sharedPrefixes(env, map) {
         if ([...DEFAULT_SOURCES, ...Object.keys(map)].some((k) => namespaceOf(k) === source)) {
             throw new Error(`EVENTS_SHARED_PREFIXES: "${p}" belongs to source "${source}", not to the network`);
         }
+        // So do the namespaces the pinned Contracts registers but this list does not name (events.*,
+        // git.*, views.*): a shared prefix there would let every service publish into them.
+        const holder = REGISTERED_NAMESPACES.get(source);
+        if (holder) throw new Error(`EVENTS_SHARED_PREFIXES: "${p}" belongs to ${holder}, not to the network`);
     }
     return out;
 }

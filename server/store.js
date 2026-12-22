@@ -93,7 +93,8 @@ function rowToEnvelope(row) {
         priority: row.priority,
         visibility: row.visibility,
         subject,
-        payload: JSON.parse(row.payload),
+        // A tombstone left by an older account erasure named the person in redacted_by: never sent.
+        payload: redaction.outboundPayload(row, JSON.parse(row.payload)),
     };
 }
 

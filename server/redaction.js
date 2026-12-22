@@ -72,6 +72,38 @@ function tombstoneActor(row) {
     return { type: 'service', id: row.source };
 }
 
+/**
+ * The redacted_by an account erasure writes. It names the reason, never the person: the marker is in
+ * the tombstone payload every read, replay and delivery sends, and in the stored row of both tiers.
+ * Erasures before 2026-12-21 wrote `account-deletion:<subject>` (an "older marker").
+ */
+const ERASURE_MARKER = 'account-deletion';
+const OLD_ERASURE_PREFIX = `${ERASURE_MARKER}:`;
+
+/** The identity-free form of a redacted_by: an older erasure marker loses its subject; anything else is unchanged. */
+function publicRedactedBy(by) {
+    return typeof by === 'string' && by.startsWith(OLD_ERASURE_PREFIX) ? ERASURE_MARKER : by;
+}
+
+/** Is `payload` (parsed) exactly a tombstone payload ({ redacted: true, redacted_at, redacted_by })? */
+function isTombstonePayload(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || payload.redacted !== true) return false;
+    const keys = Object.keys(payload);
+    return keys.length === 3 && keys.includes('redacted_at') && keys.includes('redacted_by');
+}
+
+/**
+ * The payload of a stored row as it may leave Events (read, realtime, replay, delivery): a tombstone
+ * still carrying an older erasure marker goes out without the erased person. A row known not to be
+ * redacted, or any payload that is not exactly a tombstone, is returned untouched.
+ */
+function outboundPayload(row, payload) {
+    if (row && row.redacted_at === null) return payload;
+    if (!isTombstonePayload(payload)) return payload;
+    const by = publicRedactedBy(payload.redacted_by);
+    return by === payload.redacted_by ? payload : { ...payload, redacted_by: by };
+}
+
 /** Column values that turn `row` into a tombstone. */
 function tombstone(row, { by, at }) {
     const payload = JSON.stringify({ redacted: true, redacted_at: new Date(at).toISOString(), redacted_by: by });
@@ -85,4 +117,4 @@ function tombstone(row, { by, at }) {
     };
 }
 
-module.exports = { parseDirective, sameOwner, tombstone, tombstoneActor, MAX_IDS };
+module.exports = { parseDirective, sameOwner, tombstone, tombstoneActor, publicRedactedBy, isTombstonePayload, outboundPayload, ERASURE_MARKER, OLD_ERASURE_PREFIX, MAX_IDS };
