@@ -10,7 +10,8 @@
  */
 const assert = require('assert');
 const express = require('express');
-const { createAnalyticsCollect, SITE, INGEST_SCOPE } = require('../server/analytics-collect');
+const { createAnalyticsCollect, SITE, INGEST_SCOPE, describeRequest } = require('../server/analytics-collect');
+const { boot } = require('./helpers');
 
 const KEY = Buffer.alloc(32, 7).toString('base64url');
 const INGEST = 'http://127.0.0.1:9/api/v1/analytics/ingest';
@@ -18,9 +19,13 @@ const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 
 async function serve(collector) {
     const app = express();
+    app.set('trust proxy', 'loopback');
     app.use(collector.middleware);
     app.get('/ping', (_req, res) => res.json({ ok: true }));
     app.get('/realtime/stream', (_req, res) => res.json({ stream: true }));
+    app.get('/metrics', (_req, res) => res.type('text/plain').send('ok'));
+    app.get('/api/health', (_req, res) => res.json({ ok: true }));
+    app.get('/api/ready', (_req, res) => res.json({ ready: true }));
     const server = app.listen(0, '127.0.0.1');
     await new Promise((ok) => server.once('listening', ok));
     return { server, base: `http://127.0.0.1:${server.address().port}` };
@@ -57,14 +62,47 @@ async function serve(collector) {
     assert.ok(!JSON.stringify(ev).includes('127.0.0.1'), 'no raw address in the event');
     assert.deepStrictEqual([live.stats().captured, live.stats().delivered], [1, 1]);
 
-    const sse = await fetch(`${a.base}/realtime/stream`);
-    await sse.text();
+    for (const skipped of ['/realtime/stream', '/metrics', '/api/health', '/api/ready']) {
+        const res = await fetch(`${a.base}${skipped}`);
+        await res.text();
+    }
     await pause(50);
     await live.flush();
-    assert.strictEqual(sent.length, 1, 'realtime stream produces no event');
-    assert.strictEqual(live.stats().captured, 1, 'realtime stream not captured');
+    assert.strictEqual(sent.length, 1, 'realtime stream, metrics and health/ready probes produce no events');
+    assert.strictEqual(live.stats().captured, 1, 'skipped paths not captured');
     await live.stop();
     a.server.close();
+
+    // Behind nginx's loopback peer, the collector uses Express's verified forwarded client address,
+    // so two people with the same user agent are distinct visitors and no raw address leaves.
+    const forwardedSent = [];
+    const forwardFetch = async (url, init) => { forwardedSent.push({ url: String(url), init }); return new Response(null, { status: 202 }); };
+    const forward = createAnalyticsCollect({
+        config: { analytics: { ingestUrl: INGEST, visitorKey: KEY }, oauth: { clientId: 'events', clientSecret: 'x' }, networkInternalUrl: 'http://127.0.0.1:9' },
+        tokens, fetchImpl: forwardFetch, log: console,
+    });
+    const e = await serve(forward);
+    for (const ip of ['198.51.100.10', '198.51.100.11']) {
+        const r = await fetch(`${e.base}/ping`, { headers: { 'user-agent': 'SameBrowser/1.0', 'x-forwarded-for': ip } });
+        await r.text();
+    }
+    await pause(50);
+    await forward.flush();
+    const forwardEvents = JSON.parse(forwardedSent[0].init.body).events;
+    assert.strictEqual(forwardEvents.length, 2, 'both forwarded requests captured');
+    assert.notStrictEqual(forwardEvents[0].visitor, forwardEvents[1].visitor, 'forwarded client IPs are distinct visitors behind loopback nginx');
+    assert.ok(!JSON.stringify(forwardEvents).includes('198.51.100.'), 'no raw forwarded address in events');
+    assert.ok(!JSON.stringify(forwardEvents).includes('127.0.0.1'), 'no socket peer address in events');
+    await forward.stop();
+    e.server.close();
+
+    // Complete route template for a sub-router mounted under a static prefix; unsafe/resolved mounts and
+    // non-string routes never leak user input.
+    assert.deepStrictEqual(describeRequest({ route: { path: '/v1/items/:id' }, baseUrl: '/api' }), { route: '/api/v1/items/:id' });
+    assert.deepStrictEqual(describeRequest({ route: { path: '/api/v1/events' }, baseUrl: '' }), { route: '/api/v1/events' });
+    assert.deepStrictEqual(describeRequest({ route: { path: '/v1/items/:id' }, baseUrl: '/users/123456' }), { route: null });
+    assert.strictEqual(describeRequest({ route: { path: /regex/ }, baseUrl: '' }), null);
+    assert.strictEqual(describeRequest({}), null);
 
     const off = createAnalyticsCollect({ config: { analytics: { ingestUrl: '', visitorKey: KEY } }, tokens, fetchImpl, log: console });
     assert.strictEqual(off.enabled, false, 'unset ingest URL disables');
@@ -97,5 +135,45 @@ async function serve(collector) {
     await noOauth.flush();
     assert.strictEqual(sent.length, 1, 'no-OAuth collector posts nothing');
     d.server.close();
-    console.log('analytics-collect: enabled posts one hashed event with the ingest token; realtime skipped; unset, missing key, missing OAuth stay inert');
+    // Server wiring: createApp mounts the collector, probes stay skipped, and handles.close() stops it.
+    const ingestCalls = [];
+    const bootFetch = async (url, init = {}) => {
+        const u = new URL(String(url));
+        if (u.pathname === '/api/v1/analytics/ingest') {
+            ingestCalls.push(JSON.parse(init.body));
+            return new Response(null, { status: 202 });
+        }
+        if (u.pathname === '/oauth/token') {
+            return new Response(JSON.stringify({ access_token: 'boot-token', token_type: 'Bearer', expires_in: 300 }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(null, { status: 204 });
+    };
+    const h = await boot({
+        env: {
+            OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9',
+            OV_OAUTH_CLIENT_ID: 'events', OV_OAUTH_CLIENT_SECRET: 'boot-secret',
+            ANALYTICS_INGEST_URL: INGEST, ANALYTICS_VISITOR_KEY: KEY,
+        },
+        fetchImpl: bootFetch,
+    });
+    try {
+        assert.strictEqual(h.analyticsCollect.enabled, true, 'server start creates and mounts the enabled collector');
+        const probe = await fetch(`${h.base}/api/health`);
+        await probe.text();
+        const page = await fetch(`${h.base}/limits.json`, { headers: { 'user-agent': 'BootTest/1.0', 'x-forwarded-for': '203.0.113.9' } });
+        await page.text();
+        await pause(50);
+        await h.analyticsCollect.flush();
+        assert.strictEqual(ingestCalls.length, 1, 'one ingest batch from the mounted collector');
+        assert.strictEqual(ingestCalls[0].events.length, 1, 'health probe skipped, limits.json recorded');
+        assert.strictEqual(ingestCalls[0].events[0].route, '/limits.json');
+        assert.ok(!JSON.stringify(ingestCalls[0]).includes('203.0.113.9'), 'no raw forwarded IP in sent event');
+        let stopped = 0;
+        const origStop = h.analyticsCollect.stop;
+        h.analyticsCollect.stop = async () => { stopped++; return origStop(); };
+        await h.stop();
+        assert.strictEqual(stopped, 1, 'handles.close() stops the analytics collector');
+        h.stop = async () => {};
+    } finally { await h.stop().catch(() => {}); }
+    console.log('analytics-collect: enabled posts one hashed event with the ingest token; forwarded client IPs; realtime/health/metrics skipped; unset, missing key, missing OAuth stay inert; app mount and close stop tested');
 })().catch((err) => { console.error(err); process.exit(1); });

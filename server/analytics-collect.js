@@ -13,6 +13,19 @@ const { createServiceTokenClient } = require('openvibe-sdk/auth');
 const SITE = 'openvibe.events';
 const INGEST_SCOPE = 'network.analytics.ingest';
 const SKIP_PATH = '/realtime/stream';
+const SKIP_PATHS = new Set([SKIP_PATH, '/metrics', '/api/health', '/api/ready']);
+
+// The analytics route is the complete Express template, not req.route.path alone when a router is
+// mounted below a static prefix. Never echo a resolved baseUrl that may contain identifiers or
+// user input: only combine plain static segments, otherwise keep the route's own template.
+function describeRequest(req) {
+    const route = req && req.route && req.route.path;
+    if (typeof route !== 'string' || !route.startsWith('/') || route.length > 240) return null;
+    const base = req && typeof req.baseUrl === 'string' ? req.baseUrl.replace(/\/+$/, '') : '';
+    if (!base) return { route };
+    if (!/^(\/[A-Za-z][A-Za-z0-9_-]{0,31})+$/.test(base) || /\d{4,}/.test(base)) return { route: null };
+    return { route: route.startsWith(base + '/') || route === base ? route : `${base}${route.startsWith('/') ? '' : '/'}${route}` };
+}
 
 function disabled(log, why) {
     if (why) log.warn(`[Analytics] disabled: ${why}`);
@@ -35,16 +48,20 @@ function createAnalyticsCollect({ config, fetchImpl = globalThis.fetch, log = co
     try {
         collector = collect({
             site: SITE, ingestUrl: a.ingestUrl, visitorKey: a.visitorKey, fetch: fetchImpl,
+            // Behind nginx the socket peer is always loopback; Events trusts its loopback proxy and
+            // app.js sets trust proxy loopback, so req.ip is the forwarded client address.
+            clientIp: (req) => req && req.ip,
+            describeRequest,
             getServiceToken: () => tokenClient.getToken({ audience: 'openvibe.network', scope: INGEST_SCOPE }),
         });
     } catch (err) {
         return disabled(log, err.message);
     }
-    const middleware = (req, res, next) => (req.path === SKIP_PATH ? next() : collector(req, res, next));
+    const middleware = (req, res, next) => (SKIP_PATHS.has(req.path) ? next() : collector(req, res, next));
     return {
         middleware, enabled: true, collector,
         flush: () => collector.flush(), stop: () => collector.stop(), stats: () => collector.stats(),
     };
 }
 
-module.exports = { createAnalyticsCollect, SITE, INGEST_SCOPE, SKIP_PATH };
+module.exports = { createAnalyticsCollect, SITE, INGEST_SCOPE, SKIP_PATH, SKIP_PATHS, describeRequest };
