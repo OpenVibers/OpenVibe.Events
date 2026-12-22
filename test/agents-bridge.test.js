@@ -114,6 +114,78 @@ t('progress renews the lease; submit needs the exact revision and publishes once
     assert.strictEqual(read.body.result_body, 'PR #1');
 });
 
+t('task state log keeps queued, built, imported, merged and deployed separate with source and exact commit', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const base = '0'.repeat(40);
+        const enq = await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n: 42 }, request_id: 'state-enq', source: 'codes', head_sha: base },
+        });
+        assert.strictEqual(enq.status, 201, enq.text);
+        const id = enq.body.task_id;
+        const get = async () => await request(h.base, 'GET', `/internal/agent-tasks/${id}`, { token: enqueueTok });
+        const postState = async (target, body) => await request(h.base, 'POST', `/internal/agent-tasks/${target}/states`, { token: enqueueTok, body });
+        const first = await get();
+        assert.strictEqual(first.status, 200, first.text);
+        assert.strictEqual(first.body.state_log.length, 1);
+        assert.strictEqual(first.body.state_log[0].state, 'queued');
+        assert.strictEqual(first.body.state_log[0].source, 'codes');
+        assert.strictEqual(first.body.state_log[0].head_sha, base);
+        assert.ok(!Number.isNaN(Date.parse(first.body.state_log[0].recorded_at)), 'recorded_at is a timestamp');
+        const built = await postState(id, { state: 'built', source: 'codes/worker', head_sha: 'a'.repeat(40) });
+        assert.strictEqual(built.status, 201, built.text);
+        assert.strictEqual(built.body.state, 'built');
+        assert.strictEqual(built.body.source, 'codes/worker');
+        assert.strictEqual(built.body.head_sha, 'a'.repeat(40));
+        const imported = await postState(id, { state: 'imported', source: 'dot-importer', head_sha: 'a'.repeat(40) });
+        assert.strictEqual(imported.status, 201, imported.text);
+        assert.notStrictEqual(imported.body.seq, built.body.seq, 'the same commit stays a separate state row');
+        const merged = await postState(id, { state: 'merged', source: 'github', head_sha: 'b'.repeat(40) });
+        assert.strictEqual(merged.status, 201, merged.text);
+        const deployed = await postState(id, { state: 'deployed', source: 'deploy:live', head_sha: 'b'.repeat(40) });
+        assert.strictEqual(deployed.status, 201, deployed.text);
+        assert.notStrictEqual(deployed.body.seq, merged.body.seq, 'merge and deploy stay separate even on the same commit');
+        // A retry of the same receipt stores nothing new and returns the first row; a later build at a
+        // newer commit appends a second built row without touching the first.
+        const replay = await postState(id, { state: 'imported', source: 'dot-importer', head_sha: 'a'.repeat(40) });
+        assert.strictEqual(replay.status, 200, replay.text);
+        assert.strictEqual(replay.body.seq, imported.body.seq);
+        assert.strictEqual(replay.body.recorded_at, imported.body.recorded_at);
+        const rebuilt = await postState(id, { state: 'built', source: 'codes/worker', head_sha: 'c'.repeat(40) });
+        assert.strictEqual(rebuilt.status, 201, rebuilt.text);
+        const log = (await get()).body.state_log;
+        assert.deepStrictEqual(log.map((x) => x.state), ['queued', 'built', 'imported', 'merged', 'deployed', 'built']);
+        assert.deepStrictEqual(log.map((x) => x.head_sha), [base, 'a'.repeat(40), 'a'.repeat(40), 'b'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)]);
+        assert.strictEqual(log[1].seq, built.body.seq);
+        assert.strictEqual(log[1].source, 'codes/worker');
+        // Invalid states, sources, commits and unknown tasks are refused without adding a row.
+        const before = log.length;
+        const badState = await postState(id, { state: 'reviewed', source: 'github', head_sha: 'b'.repeat(40) });
+        assert.strictEqual(badState.status, 400, badState.text);
+        assert.strictEqual(badState.body.code, 'agents.invalid_state');
+        const badSource = await postState(id, { state: 'built', source: 'bad source', head_sha: 'd'.repeat(40) });
+        assert.strictEqual(badSource.status, 400, badSource.text);
+        assert.strictEqual(badSource.body.code, 'agents.invalid_source');
+        for (const head_sha of ['abc123', 'g'.repeat(40), undefined]) {
+            const badSha = await postState(id, { state: 'built', source: 'github', head_sha });
+            assert.strictEqual(badSha.status, 400, badSha.text);
+            assert.strictEqual(badSha.body.code, 'agents.invalid_head_sha');
+        }
+        const missing = await postState('task_missing', { state: 'built', source: 'github', head_sha: 'd'.repeat(40) });
+        assert.strictEqual(missing.status, 404, missing.text);
+        assert.strictEqual(missing.body.code, 'agents.not_found');
+        const workerDenied = await request(h.base, 'POST', `/internal/agent-tasks/${id}/states`, {
+            token: worker, body: { state: 'built', source: 'github', head_sha: 'd'.repeat(40) },
+        });
+        assert.strictEqual(workerDenied.status, 403, workerDenied.text);
+        assert.strictEqual((await get()).body.state_log.length, before, 'refused reports leave the append-only log unchanged');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('at most 6 active leases per worker', async () => {
     const w2 = serviceToken('dot2', ['events.agents.work']);
     for (let i = 0; i < 8; i++) await enqueue('bulk', { i }, `bulk-${i}`);
