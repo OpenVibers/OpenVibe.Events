@@ -19,6 +19,10 @@
  * rotates the batch's tokens and returns the same tasks still leased — the old tokens die);
  * submit/progress are idempotent by request_id (per worker, the stored answer replays and nothing
  * is published twice); enqueues are idempotent on their request_id. Claim tokens are stored hashed.
+ * One owner per piece of work (plan card 28): a task may carry a scope_key (e.g. a repo and branch);
+ * while one live claim holds a key, no other task with that key is handed out — not to another
+ * worker, not twice in one batch. Finishing or an expired lease frees the key; a unique index on
+ * claimed rows refuses a racing second owner (the loser gets scope_contended and claims again).
  *
  * Auth, two modes for the worker tools:
  *   - a first-party service token holding events.agents.work (the tests' and internal pullers' mode;
@@ -38,6 +42,7 @@ const { CAPS, allows } = require('./auth');
 const MAX_LEASES = 6;
 const MAX_BODY_BYTES = 64 * 1024;
 const KIND_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
+const SCOPE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:\/@+-]{0,199}$/;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const OUTCOMES = ['completed', 'unverified', 'blocked'];
 const PROTOCOL_VERSION = '2024-11-05';
@@ -56,7 +61,7 @@ const iso = (ms) => new Date(ms).toISOString();
 const TOOLS = [
     {
         name: 'claim_tasks',
-        description: 'Claim up to 6 queued tasks (at most 6 active leases per worker). Returns task ids, kinds, revisions, claim tokens and lease deadlines only — never payloads; call get_task for a body. Replaying a batch_id returns the same still-leased tasks with rotated tokens.',
+        description: 'Claim up to 6 queued tasks (at most 6 active leases per worker). A task whose scope_key another live claim holds is skipped (one owner per piece of work). Returns task ids, kinds, scope keys, revisions, claim tokens and lease deadlines only — never payloads; call get_task for a body. Replaying a batch_id returns the same still-leased tasks with rotated tokens.',
         inputSchema: {
             type: 'object', additionalProperties: false,
             properties: {
@@ -119,7 +124,10 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         expire: db.prepare(`UPDATE agent_tasks SET status = 'queued', claimed_by = NULL, claim_token_hash = NULL,
             lease_expires_at = NULL, updated_at = ? WHERE status = 'claimed' AND lease_expires_at <= ?`),
         activeCount: db.prepare(`SELECT COUNT(*)::int AS n FROM agent_tasks WHERE status = 'claimed' AND claimed_by = ?`),
-        queued: db.prepare(`SELECT * FROM agent_tasks WHERE status = 'queued' ORDER BY created_at, id LIMIT ? FOR UPDATE SKIP LOCKED`),
+        // Queued tasks whose scope_key no live claim holds (expired leases were requeued just before).
+        queued: db.prepare(`SELECT * FROM agent_tasks t WHERE t.status = 'queued' AND (t.scope_key IS NULL OR NOT EXISTS (
+            SELECT 1 FROM agent_tasks c WHERE c.status = 'claimed' AND c.scope_key = t.scope_key))
+            ORDER BY t.created_at, t.id LIMIT ? FOR UPDATE OF t SKIP LOCKED`),
         byToken: db.prepare(`SELECT * FROM agent_tasks WHERE claim_token_hash = ? FOR UPDATE`),
         byId: db.prepare(`SELECT * FROM agent_tasks WHERE id = ?`),
         byIdForUpdate: db.prepare(`SELECT * FROM agent_tasks WHERE id = ? FOR UPDATE`),
@@ -137,13 +145,14 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         requestGet: db.prepare(`SELECT response FROM agent_requests WHERE worker = ? AND request_id = ?`),
         requestAdd: db.prepare(`INSERT INTO agent_requests (worker, request_id, response, created_at) VALUES (?, ?, ?, ?)`),
         enqueueReplay: db.prepare(`SELECT * FROM agent_tasks WHERE enqueue_request_id = ?`),
-        enqueueAdd: db.prepare(`INSERT INTO agent_tasks (id, kind, payload, status, revision, enqueue_request_id, created_at, updated_at)
-            VALUES (?, ?, ?, 'queued', 1, ?, ?, ?)`),
+        enqueueAdd: db.prepare(`INSERT INTO agent_tasks (id, kind, payload, status, revision, enqueue_request_id, scope_key, created_at, updated_at)
+            VALUES (?, ?, ?, 'queued', 1, ?, ?, ?, ?)`),
     };
 
     const descriptor = (row, token) => ({
         task_id: row.id,
         kind: row.kind,
+        scope_key: row.scope_key || null,
         revision: Number(row.revision),
         claim_token: token,
         lease_expires_at: iso(row.lease_expires_at),
@@ -208,6 +217,17 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             if (!Number.isInteger(args.limit) || args.limit < 1) throw new ToolError('invalid_params', 'limit must be a positive whole number');
             limit = Math.min(args.limit, MAX_LEASES);
         }
+        try {
+            return await claimInTx(worker, batchId, limit);
+        } catch (err) {
+            if (err && err.code === '23505' && /one_owner_per_scope/.test(String(err.constraint || err.message))) {
+                throw new ToolError('scope_contended', 'another worker claimed the same scope_key at the same moment; claim again');
+            }
+            throw err;
+        }
+    }
+
+    async function claimInTx(worker, batchId, limit) {
         return await db.tx(async () => {
             const t = now();
             await q.expire.run(t, t);
@@ -237,7 +257,12 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             const rows = await q.queued.all(want);
             const out = [];
             const ids = [];
+            const held = new Set();
             for (const row of rows) {
+                if (row.scope_key) {
+                    if (held.has(row.scope_key)) continue;   // one owner per key, even within a batch
+                    held.add(row.scope_key);
+                }
                 const token = newClaimToken();
                 const lease = t + leaseMs;
                 await q.claim.run(worker, hashToken(token), lease, t, row.id);
@@ -438,15 +463,17 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             if (Buffer.byteLength(payloadText) > MAX_BODY_BYTES) return http.sendProblem(res, 400, 'agents.payload_too_large', { detail: `payload must serialize to at most ${MAX_BODY_BYTES} bytes` });
             const requestId = body.request_id == null ? null : String(body.request_id);
             if (requestId !== null && (requestId.length < 1 || requestId.length > 128)) return http.sendProblem(res, 400, 'agents.invalid_request_id', { detail: 'request_id must be 1..128 characters' });
+            const scopeKey = body.scope_key == null ? null : String(body.scope_key);
+            if (scopeKey !== null && !SCOPE_KEY_RE.test(scopeKey)) return http.sendProblem(res, 400, 'agents.invalid_scope_key', { detail: 'scope_key must be 1..200 characters: letters, digits and . _ : / @ + -' });
             if (requestId) {
                 const existing = await q.enqueueReplay.get(requestId);
-                if (existing) return res.status(200).json({ task_id: existing.id, kind: existing.kind, revision: Number(existing.revision), status: existing.status });
+                if (existing) return res.status(200).json({ task_id: existing.id, kind: existing.kind, scope_key: existing.scope_key || null, revision: Number(existing.revision), status: existing.status });
             }
             const id = ids.newId('task');
             const enqueuedAt = now();
-            await q.enqueueAdd.run(id, kind, payloadText, requestId, enqueuedAt, enqueuedAt);
+            await q.enqueueAdd.run(id, kind, payloadText, requestId, scopeKey, enqueuedAt, enqueuedAt);
             log.log(`[agents] task ${id} queued (kind ${kind}); no doorbell subscriber — the dot pulls on schedule`);
-            return res.status(201).json({ task_id: id, kind, revision: 1, status: 'queued' });
+            return res.status(201).json({ task_id: id, kind, scope_key: scopeKey, revision: 1, status: 'queued' });
         } catch (err) {
             return next(err);
         }
@@ -458,6 +485,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             return res.json({
                 task_id: row.id,
                 kind: row.kind,
+                scope_key: row.scope_key || null,
                 status: row.status,
                 revision: Number(row.revision),
                 claimed_by: row.claimed_by,

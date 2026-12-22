@@ -174,6 +174,52 @@ t("the dot's scoped OAuth token works as its subject; other scopes and issuers d
     assert.strictEqual(app.status, 401, 'a developer-app token is never a worker');
 });
 
+t('one owner per scope_key: contended, same-batch, freed by submit and by an expired lease (worker restart)', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const bad = await request(h.base, 'POST', '/internal/agent-tasks', { token: enqueueTok, body: { kind: 'fix', payload: {}, scope_key: 'bad key!' } });
+        assert.strictEqual(bad.status, 400, bad.text);
+        const enq = async (n, key) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n }, scope_key: key, request_id: `scope-${n}` },
+        })).body;
+        const t1 = await enq(1, 'OpenVibe.Codes:feat/x');
+        const t2 = await enq(2, 'OpenVibe.Codes:feat/x');
+        const t3 = await enq(3, 'OpenVibe.Codes:feat/y');
+        assert.strictEqual(t1.scope_key, 'OpenVibe.Codes:feat/x');
+        const a = serviceToken('scope-a', ['events.agents.work']);
+        const b = serviceToken('scope-b', ['events.agents.work']);
+        // Same batch: the second task on feat/x is not handed out with the first.
+        const first = (await call(a, 'claim_tasks', { limit: 2 })).structuredContent.tasks;
+        assert.deepStrictEqual(first.map((x) => x.task_id), [t1.task_id], 'only the first feat/x task in one batch');
+        assert.strictEqual(first[0].scope_key, 'OpenVibe.Codes:feat/x');
+        // Contended: another worker gets feat/y, never the held feat/x.
+        const second = (await call(b, 'claim_tasks', {})).structuredContent.tasks;
+        assert.deepStrictEqual(second.map((x) => x.task_id), [t3.task_id], 'feat/x stays with its one owner');
+        // Submitting frees the key: the next feat/x task can be claimed.
+        await call(a, 'submit_result', {
+            claim_token: first[0].claim_token, revision: 1, outcome: 'completed', body: 'ok',
+            evidence: { model: 'm', effort: 'high', run_ref: 'r1' },
+        });
+        const third = (await call(b, 'claim_tasks', {})).structuredContent.tasks;
+        assert.deepStrictEqual(third.map((x) => x.task_id), [t2.task_id]);
+        // Worker restart: b goes silent, its lease expires, a (restarted) takes feat/x over with a new token.
+        h.clock.advance(601_000);
+        const fourth = (await call(a, 'claim_tasks', {})).structuredContent.tasks;
+        assert.ok(fourth.some((x) => x.task_id === t2.task_id), 'the expired feat/x claim moved to the new owner');
+        assert.strictEqual(toolErr(await call(b, 'get_task', { claim_token: third[0].claim_token })), 'claim_not_found');
+        // The index refuses a second claimed row for one key even if a claim raced past the check.
+        await assert.rejects(h.store.db.prepare(`UPDATE agent_tasks SET status = 'claimed', claimed_by = 'svc:race',
+            lease_expires_at = ? WHERE id = ?`).run(h.clock.now() + 600000, t1.task_id), /one_owner_per_scope|unique/i);
+        const read = await request(h.base, 'GET', `/internal/agent-tasks/${t2.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.scope_key, 'OpenVibe.Codes:feat/x');
+        assert.strictEqual(read.body.status, 'claimed');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('resource metadata names Network as the authorization server', async () => {
     const r = await request(h.base, 'GET', '/.well-known/oauth-protected-resource', {});
     assert.strictEqual(r.status, 200, r.text);
