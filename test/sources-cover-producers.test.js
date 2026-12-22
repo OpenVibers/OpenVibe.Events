@@ -23,4 +23,7 @@ const outside = manifests.flatMap((m) => {
 });
 assert.deepStrictEqual(outside, [], 'every produced event type is covered by its producer\'s sources-table prefixes');
 assert.ok(table.media.includes('views.milestone') && !table.media.includes('views.'), 'media may publish its declared views.milestone, not the whole views namespace');
+const mediaHub = manifests.find((m) => (m.id || m.service) === 'media-hub');
+assert.ok(mediaHub && mediaHub.eventsProduced.includes('ai.activity'), 'media-hub manifest declares ai.activity');
+assert.ok(table['media-hub'].includes('ai.activity') && !table['media-hub'].includes('ai.'), 'media-hub may publish its declared ai.activity, not the whole ai namespace');
 console.log(`sources cover producers: ${producers.length} producers, all allowed`);
