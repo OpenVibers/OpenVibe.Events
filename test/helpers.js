@@ -86,11 +86,24 @@ async function boot({ env = {}, clock = manualClock(), worker = 'manual', fetchI
     // One database per boot (PGlite, or EVENTS_TEST_STORE=pg: the containers), dropped when the boot stops. A caller
     // may pass a shared, already-migrated handle (several app instances on one database: the fabric tests).
     const testdb = sharedDb ? { db: sharedDb, close: async () => {} } : await require('./db').testDb();
-    const h = await start({ config, db: testdb.db, clock, log: silent, fetchImpl, deliveryFetch, appPost, dnsLookup });
+    let h;
+    try {
+        h = await start({ config, db: testdb.db, clock, log: silent, fetchImpl, deliveryFetch, appPost, dnsLookup });
+    } catch (err) {
+        // A rejected start must not leak the boot's database.
+        await testdb.close().catch(() => {});
+        throw err;
+    }
     const base = `http://127.0.0.1:${h.server.address().port}`;
     return {
         ...h, base, clock,
-        async stop() { await h.close(); await testdb.close(); },
+        async stop() {
+            // Both closes are attempted and awaited; an Events shutdown rejection must not skip the DB close.
+            let failure = null;
+            try { await h.close(); } catch (err) { failure = err; }
+            try { await testdb.close(); } catch (err) { failure ??= err; }
+            if (failure) throw failure;
+        },
     };
 }
 
