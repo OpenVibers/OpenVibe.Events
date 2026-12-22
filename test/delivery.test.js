@@ -259,25 +259,41 @@ t('backpressure: one in flight per subscription, <= maxInflight (20) overall', a
     let peak = 0;
     const perSub = new Map();
     let perSubPeak = 0;
+    // Barrier, not a sleep: completions are held until all 20 slots are in
+    // flight, so the peak is deterministic. Through PgBouncer the claim loop
+    // can take longer than a 15ms fetch to launch 20 deliveries (CI saw
+    // peak 19); holding the first wave makes the launch order irrelevant.
+    let releaseGate;
+    const gate = new Promise((resolve) => { releaseGate = resolve; });
     const fetchImpl = async (url, init) => {
         const sub = init.headers['X-OpenVibe-Subscription-Id'];
         concurrent++; peak = Math.max(peak, concurrent);
         perSub.set(sub, (perSub.get(sub) || 0) + 1); perSubPeak = Math.max(perSubPeak, perSub.get(sub));
-        await sleep(15);
+        if (concurrent >= 20) releaseGate();
+        await gate;
         concurrent--; perSub.set(sub, perSub.get(sub) - 1);
         return new Response(null, { status: 204 });
     };
     const bp = await boot({ deliveryFetch: fetchImpl });
-    for (let i = 0; i < 25; i++) {
-        const r = await request(bp.base, 'POST', '/api/v1/subscriptions', { token: serviceToken(`bp${i}`, ['events.subscription.manage']), body: { topic_pattern: 'live.bp.*', endpoint: 'http://127.0.0.1:9/hook' } });
-        assert.strictEqual(r.status, 201);
+    let gateFailsafe;
+    try {
+        for (let i = 0; i < 25; i++) {
+            const r = await request(bp.base, 'POST', '/api/v1/subscriptions', { token: serviceToken(`bp${i}`, ['events.subscription.manage']), body: { topic_pattern: 'live.bp.*', endpoint: 'http://127.0.0.1:9/hook' } });
+            assert.strictEqual(r.status, 201);
+        }
+        for (let i = 0; i < 3; i++) await request(bp.base, 'POST', '/api/v1/events', { token: live, body: envelope('live', { event_type: 'live.bp.x' }) });
+        gateFailsafe = setTimeout(releaseGate, 8000); // never hang the drain if the wave size changes
+        await bp.worker.drain();
+
+        // Both peaks include all 75 deliveries, not just the blocked first wave.
+        assert.strictEqual(peak, 20, `peak in flight ${peak}`);
+        assert.strictEqual(perSubPeak, 1, 'never two in flight for one subscription, across every batch');
+        assert.strictEqual((await bp.store.deliveryCounts({ fresh: true })).delivered, 75);
+    } finally {
+        clearTimeout(gateFailsafe);
+        releaseGate();
+        await bp.stop();
     }
-    for (let i = 0; i < 3; i++) await request(bp.base, 'POST', '/api/v1/events', { token: live, body: envelope('live', { event_type: 'live.bp.x' }) });
-    await bp.worker.drain();
-    assert.strictEqual(peak, 20, `peak in flight ${peak}`);
-    assert.strictEqual(perSubPeak, 1);
-    assert.strictEqual((await bp.store.deliveryCounts({ fresh: true })).delivered, 75);
-    await bp.stop();
 });
 
 t('the real loop delivers without drain()', async () => {

@@ -18,10 +18,15 @@ t('the picture is the week\'s publishers, the bus and the subscriptions, from th
     assert.deepStrictEqual(rows, [['Live', 100, '12,480'], ['Chat', 75, '9,301'], ['Network', 17, '2,110'], ['Wiki', 6, '801']], 'the four that published most, each bar its share of the largest');
     assert.match(scene, /and 1 more service</, 'the rest are counted (developer apps are not a service)');
     assert.match(scene, /<p class="ev-scene-bus"><b>The bus<\/b><span>24,958 events this week<\/span><\/p>/);
-    assert.match(scene, /<p class="ev-scene-subs"><b>61<\/b> subscriptions receive them, signed and retried<\/p>/);
+    assert.match(scene, /<p class="ev-scene-subs"><b>61<\/b> subscriptions receive them, signed, retried under the default policy<\/p>/);
     assert.ok(!/sc-orbit/.test(page), 'the generic orbit is gone');
     assert.match(page, /html\[data-ov-motion=off\] \.ev-scene-flow i\{display:none\}/, 'the traffic stops only with motion off');
     assert.ok(!/prefers-reduced-motion/.test(page), 'Calm plays the scene, smaller and slower');
+});
+
+t('one subscription gets the same default-policy qualification', () => {
+    const page = render({ ...base, subscriptions: 1, services: [{ ns: 'live', n: 3 }, { ns: 'blog', n: 1 }] });
+    assert.match(page, /<p class="ev-scene-subs"><b>1<\/b> subscription receives them, signed, retried under the default policy<\/p>/);
 });
 
 t('no subscriptions: that line is left out, not shown as zero', () => {

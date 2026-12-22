@@ -11,7 +11,7 @@ module.exports = (config) => {
     return {
         id: 'events',
         name: 'OpenVibe.Events',
-        purpose: 'The OpenVibe network\'s durable event bus: publish once and every subscriber gets it signed, retried and replayable, by webhook, pull or realtime stream, with dead-letter inspection and replay.',
+        purpose: 'The OpenVibe network\'s durable event bus: publish once and every subscriber gets a signed webhook (retried under the default at-least-once policy; permanent failures are not retried), services and apps with the read grant pull by cursor, and browsers follow authorized realtime streams that resume within retention, with dead-letter inspection and replay.',
         home: siteUrl,
         site: new URL(siteUrl).hostname,
         api: `${baseUrl}/api/v1`,
