@@ -22,7 +22,7 @@ const express = require('express');
 const { ids, http } = require('openvibe-contracts');
 const topics = require('../topics');
 const { checkEndpoint } = require('../endpoints');
-const { subscriptionView } = require('../store');
+const { subscriptionView, StoreError } = require('../store');
 const { CAPS } = require('../auth');
 const apps = require('../apps');
 const { checkAppEndpoint } = require('../egress');
@@ -173,7 +173,9 @@ function subscriptionsRouter({ config, store, auth, dnsLookup, limits, worker = 
     // left means call again), 'discard' drops them on purpose; `expired`/`pruned` are the ones retention took first, which
     // keep the gap open until a discard. `missed` is null when no gap is known. The resume and the choice are one
     // transaction (store.resumeSubscription): a failure leaves the subscription paused and its gap intact, answered as a
-    // 500 problem, never a hung request. Never logs an event or a person.
+    // 500 problem, never a hung request. The checks above answer early; the ownership and the app's revocation are decided
+    // again inside that transaction (store.authorizeResume), so a revocation committing after them is never followed by
+    // an enable. Never logs an event or a person.
     const MISSED = ['keep', 'deliver', 'discard'];
     const toggle = limits('events.subscription.toggle', change);
     for (const [action, enabled] of [['disable', false], ['enable', true]]) {
@@ -187,7 +189,17 @@ function subscriptionsRouter({ config, store, auth, dnsLookup, limits, worker = 
                 const sub = await own(req, res);
                 if (!sub) return;
                 if (!enabled) return res.json(subscriptionView(await store.setSubscriptionEnabled(sub.id, false)));
-                const out = await store.resumeSubscription(sub.id, missed);
+                const p = req.principal;
+                const principal = p.kind === 'app'
+                    ? { kind: 'app', consumer: p.sub, projectId: p.projectId, env: p.env, issuedAt: p.iat * 1000 }
+                    : { kind: 'service', consumer: consumerOf(req) };
+                let out;
+                try {
+                    out = await store.resumeSubscription(sub.id, missed, { principal });
+                } catch (err) {
+                    if (err instanceof StoreError) return http.sendProblem(res, err.status, err.code, { detail: err.message, ctx: req.ov });
+                    throw err;
+                }
                 if (out.missed && out.missed.action === 'queued' && out.missed.events) worker?.kick();
                 res.json({ ...subscriptionView(out.subscription), missed: out.missed });
             } catch (err) {

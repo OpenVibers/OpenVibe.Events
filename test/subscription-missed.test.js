@@ -1,6 +1,6 @@
 'use strict';
 /**
- * A paused subscription's gap (migration 0015, store.setEnabled / resumeSubscription, POST …/enable { missed }): the
+ * A paused subscription's gap (migration 0017, store.setEnabled / resumeSubscription, POST …/enable { missed }): the
  * events published while it was paused are kept until the owner delivers or discards them, exactly, in either commit
  * order of a pause, a resume and a publish, and a failure changes nothing. One boot; the retention section runs last
  * (its prune moves every event of this boot to the replay tier).
@@ -8,7 +8,7 @@
 const assert = require('assert');
 const crypto = require('crypto');
 const { ids } = require('openvibe-contracts');
-const { boot, request, serviceToken, envelope, subscriber, suite } = require('./helpers');
+const { boot, request, serviceToken, appToken, envelope, subscriber, suite } = require('./helpers');
 
 const t = suite('subscription-missed');
 let h;
@@ -275,6 +275,99 @@ t('expired and pruned events of a gap are reported, keep the gap open, and only 
     await h.worker.drain();
     assert.deepStrictEqual(sentTo('live.old.'), [fresh.event_id], 'nothing sent twice');
     await disable(sub);
+});
+
+// Review of 833f06f8, point 1: the gap was one range from the first pause to the last resume, so an event published while
+// the subscription was on between two pauses (and delivered then) fell inside it; once retention moved it to the replay
+// tier its delivery row went with it and it was counted expired, leaving the gap open for ever. The same happened to a
+// missed event a deliver had already queued and sent: archived later, it came back as expired. Each pause is its own
+// interval now, and a deliver records what it resolved. After the retention section: this boot's clock is a month on.
+t('only the paused intervals are the gap: an event delivered between pauses, or sent by a deliver, never comes back as lost', async () => {
+    const sub = await subscribe('live.twice.*');
+    await disable(sub);
+    assert.deepStrictEqual((await enable(sub)).body.missed, { action: 'kept', events: 0, complete: true, expired: 0, pruned: 0 }, 'an empty gap, kept');
+    const between = await publish(ev('live.twice.between'));
+    await h.worker.drain();
+    assert.deepStrictEqual(sentTo('live.twice.'), [between.event_id], 'delivered normally: the subscription was on');
+    h.clock.advance(31 * DAY);
+    await disable(sub);
+    const [m1, m2] = [await publish(ev('live.twice.a')), await publish(ev('live.twice.b'))];
+    const p = await h.store.prune({ now: h.clock.now(), retentionDays: 30, replayRetentionDays: 90 });
+    assert.ok(p.archived >= 1, JSON.stringify(p));
+    assert.ok(await h.store.getEvent(between.event_id), 'the delivered one is in the replay tier now');
+    const queued = await enable(sub, { missed: 'deliver' });
+    assert.deepStrictEqual(queued.body.missed, { action: 'queued', events: 2, complete: true, expired: 0, pruned: 0 },
+        'the two genuinely missed, and nothing lost: the delivered one was never in a pause');
+    await h.worker.drain();
+    assert.deepStrictEqual(sentTo('live.twice.'), [between.event_id, m1.event_id, m2.event_id]);
+    assert.strictEqual((await enable(sub, { missed: 'deliver' })).body.missed, null, 'closed');
+
+    // A deliver page sends the first missed event; retention then moves it. The next page must not count it as expired.
+    await disable(sub);
+    const m3 = await publish(ev('live.twice.c'));
+    h.clock.advance(31 * DAY);
+    const m4 = await publish(ev('live.twice.d'));
+    assert.deepStrictEqual((await h.store.resumeSubscription(sub.id, 'deliver', { max: 1 })).missed,
+        { action: 'queued', events: 1, complete: false, expired: 0, pruned: 0 }, 'one page: call again');
+    await h.worker.drain();
+    await h.store.prune({ now: h.clock.now(), retentionDays: 30, replayRetentionDays: 90 });
+    assert.ok(await h.store.getEvent(m3.event_id), 'the sent one is in the replay tier now');
+    assert.deepStrictEqual((await h.store.resumeSubscription(sub.id, 'deliver', { max: 1 })).missed,
+        { action: 'queued', events: 1, complete: true, expired: 0, pruned: 0 }, 'the sent one is resolved, not expired');
+    await h.worker.drain();
+    assert.deepStrictEqual(sentTo('live.twice.'), [between.event_id, m1.event_id, m2.event_id, m3.event_id, m4.event_id], 'each once');
+
+    // A real loss stays reported, and is reported the same after the events a deliver sent next to it are moved too.
+    await disable(sub);
+    const lost = await publish(ev('live.twice.lost'));
+    h.clock.advance(31 * DAY);
+    const m5 = await publish(ev('live.twice.e'));
+    await h.store.prune({ now: h.clock.now(), retentionDays: 30, replayRetentionDays: 90 });
+    assert.ok(await h.store.getEvent(lost.event_id), 'moved before anyone resumed');
+    assert.deepStrictEqual((await enable(sub, { missed: 'deliver' })).body.missed, { action: 'queued', events: 1, complete: false, expired: 1, pruned: 0 });
+    await h.worker.drain();
+    h.clock.advance(31 * DAY);
+    await h.store.prune({ now: h.clock.now(), retentionDays: 30, replayRetentionDays: 90 });
+    assert.ok(await h.store.getEvent(m5.event_id), 'the sent one is in the replay tier now');
+    assert.deepStrictEqual((await enable(sub)).body.missed, { action: 'kept', events: 0, complete: false, expired: 1, pruned: 0 }, 'still the one loss');
+    assert.deepStrictEqual((await enable(sub, { missed: 'discard' })).body.missed, { action: 'discarded', events: 0, complete: true, expired: 1, pruned: 0 });
+    await disable(sub);
+});
+
+// Review of 833f06f8, point 2: the route checked the app's grant, then resumed in a transaction of its own, so a
+// revocation committing in between was followed by an enable: a revoked app's subscription was on again. The ownership
+// and the revocation are checked inside the resume's transaction now, after the sequence row it shares with a revocation.
+t('a revocation that commits after the route\'s check refuses the resume and leaves the subscription paused', async () => {
+    for (const [type, payload, status, code] of [
+        ['network.app.revoked', {}, 401, 'token.revoked'],
+        ['network.grant.changed', { capability: 'events.app.subscribe', to: 'revoked' }, 403, 'capability.denied'],
+    ]) {
+        const appId = ids.newId('app');
+        const projectId = `prj_${ids.ulid()}`;
+        const key = `p${projectId.slice(4).toLowerCase()}`;
+        const sub = await h.store.createSubscription({ id: ids.newId('subscription'), consumer: `app:${appId}`, topicPattern: `app.${key}.*`,
+            endpoint: stub.url, secret: `whsec_${'cd'.repeat(32)}`, projectId, env: 'production' });
+        await h.store.setSubscriptionEnabled(sub.id, false);
+        const token = appToken({ appId, projectId, env: 'production', cap: ['events.app.subscribe'] });
+        const revocation = filled(envelope('network', { event_type: type, subject: { type: 'app', id: appId }, payload }));
+        const tx = h.store.db.tx;
+        let armed = true;
+        h.store.db.tx = async (fn, opts) => {
+            if (armed) {
+                armed = false;
+                await h.store.insertBatch([revocation], { publisher: 'network' });
+            }
+            return await tx(fn, opts);
+        };
+        let r;
+        try {
+            r = await request(h.base, 'POST', `/api/v1/subscriptions/${sub.id}/enable`, { token, body: { missed: 'deliver' } });
+        } finally { h.store.db.tx = tx; }
+        assert.strictEqual(armed, false, `${type}: the revocation committed between the check and the resume`);
+        assert.strictEqual(r.status, status, `${type}: ${r.text}`);
+        assert.strictEqual(r.body.code, code);
+        assert.strictEqual(await enabledNow(sub), false, `${type}: still paused`);
+    }
 });
 
 t('stop', async () => {
