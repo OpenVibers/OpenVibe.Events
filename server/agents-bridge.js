@@ -18,7 +18,11 @@
  * (another worker presenting the token is refused); claims are idempotent by batch_id (a replay
  * rotates the batch's tokens and returns the same tasks still leased — the old tokens die);
  * submit/progress are idempotent by request_id (per worker, the stored answer replays and nothing
- * is published twice); enqueues are idempotent on their request_id. Claim tokens are stored hashed.
+ * is published twice); enqueues are idempotent on their request_id. A submit retry must carry the
+ * identical terminal receipt (task, revision, outcome, body and evidence), or a reused request_id
+ * is refused as request_conflict. A finished task refuses a different request_id as
+ * already_submitted with its stored outcome, never counting the verdict twice (its finished claim
+ * token hash is kept only to answer that refusal). Claim tokens are stored hashed.
  * One owner per piece of work (plan card 28): a task may carry a scope_key, `<repo>:<branch>`;
  * while one live claim holds a key, no other task with that key is handed out — not to another
  * worker, not twice in one batch. Finishing or an expired lease frees the key; a unique index on
@@ -56,9 +60,10 @@ const HEAD_SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
 const PROTOCOL_VERSION = '2024-11-05';
 
 class ToolError extends Error {
-    constructor(code, message) {
+    constructor(code, message, details = null) {
         super(message);
         this.code = code;
+        this.details = details;
     }
 }
 
@@ -125,7 +130,7 @@ const TOOLS = [
     },
     {
         name: 'submit_result',
-        description: 'Submit the terminal result for a claimed task: exact revision, outcome completed|unverified|blocked, a body, and evidence {model, effort, run_ref} from the run. Optional request_id makes the call idempotent.',
+        description: 'Submit the terminal result for a claimed task: exact revision, outcome completed|unverified|blocked, a body, and evidence {model, effort, run_ref} from the run. Optional request_id makes the call idempotent only for an identical terminal receipt; reusing it for a different request is refused as request_conflict, and a finished task refuses a different request_id as already_submitted with its stored outcome.',
         inputSchema: {
             type: 'object', additionalProperties: false, required: ['claim_token', 'revision', 'outcome', 'body', 'evidence'],
             properties: {
@@ -177,7 +182,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         expireOne: db.prepare(`UPDATE agent_tasks SET status = 'queued', claimed_by = NULL, claim_token_hash = NULL,
             lease_expires_at = NULL, updated_at = ? WHERE id = ? AND status = 'claimed'`),
         finish: db.prepare(`UPDATE agent_tasks SET status = ?, outcome = ?, result_body = ?, evidence = ?,
-            claim_token_hash = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE id = ?`),
+            lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE id = ?`),
         batchById: db.prepare(`SELECT * FROM agent_batches WHERE batch_id = ?`),
         batchMine: db.prepare(`SELECT * FROM agent_batches WHERE worker = ? AND batch_id = ?`),
         batchAdd: db.prepare(`INSERT INTO agent_batches (worker, batch_id, task_ids, created_at) VALUES (?, ?, ?, ?)`),
@@ -244,9 +249,16 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         return row ? JSON.parse(row.response) : null;
     }
 
-    async function remember(worker, requestId, response) {
+    async function remember(worker, requestId, response, taskId = null) {
         if (!requestId) return;
-        await q.requestAdd.run(worker, requestId, JSON.stringify(response), now());
+        try {
+            await q.requestAdd.run(worker, requestId, JSON.stringify(response), now());
+        } catch (err) {
+            if (err && err.code === '23505') {
+                throw new ToolError('request_conflict', 'this request_id was already used for a different request', taskId ? { task_id: taskId } : null);
+            }
+            throw err;
+        }
     }
 
     /** The row behind a claim token, with the holder and lease rules applied. `t` is a transaction handle's db. */
@@ -394,22 +406,52 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             if (typeof ev[k] !== 'string' || !ev[k] || ev[k].length > 200) throw new ToolError('invalid_params', `evidence.${k} is required (at most 200 characters)`);
         }
         const evidence = { model: ev.model, effort: ev.effort, run_ref: ev.run_ref };
+        const evidenceText = JSON.stringify(evidence);
         const requestId = args.request_id == null ? null : String(args.request_id);
-        const replay = await replayOf(worker, requestId);
-        if (replay) return replay;
-        const finished = await db.tx(async () => {
-            const row = await claimedRow(worker, args.claim_token);
+        const result = await db.tx(async () => {
+            const row = await q.byToken.get(hashToken(args.claim_token));
+            if (!row) throw new ToolError('claim_not_found', 'no live claim holds that token');
+            if (row.claimed_by !== worker) throw new ToolError('wrong_worker', 'that claim belongs to another worker');
+            const stored = requestId ? await q.requestGet.get(worker, requestId) : null;
+            if (stored) {
+                const replay = JSON.parse(stored.response);
+                const sameReceipt = OUTCOMES.includes(row.status) && replay && typeof replay === 'object'
+                    && replay.task_id === row.id
+                    && replay.status === args.outcome
+                    && replay.revision === Number(row.revision)
+                    && Number(row.revision) === args.revision
+                    && row.outcome === args.outcome
+                    && row.result_body === args.body
+                    && row.evidence === evidenceText;
+                if (sameReceipt) return { replay };
+                throw new ToolError('request_conflict', 'this request_id was already used for a different request', { task_id: row.id });
+            }
+            if (OUTCOMES.includes(row.status)) {
+                const outcome = row.outcome || row.status;
+                throw new ToolError('already_submitted', `the task already finished with outcome ${outcome}`, {
+                    task_id: row.id,
+                    status: outcome,
+                    outcome,
+                    revision: Number(row.revision),
+                });
+            }
+            if (row.status !== 'claimed') throw new ToolError('not_claimed', `the task is ${row.status}, not claimed`);
+            if (row.lease_expires_at == null || Number(row.lease_expires_at) <= now()) {
+                await q.expireOne.run(now(), row.id);
+                throw new ToolError('lease_expired', 'the lease expired and the task was requeued; claim it again');
+            }
             if (Number(row.revision) !== args.revision) {
                 throw new ToolError('revision_mismatch', `the task is at revision ${Number(row.revision)}, not ${args.revision}`);
             }
             const t = now();
-            await q.finish.run(args.outcome, args.outcome, args.body, JSON.stringify(evidence), t, t, row.id);
+            await q.finish.run(args.outcome, args.outcome, args.body, evidenceText, t, t, row.id);
             const out = { task_id: row.id, status: args.outcome, revision: Number(row.revision) };
-            await remember(worker, requestId, out);
-            return { ...row, outcome: args.outcome, completed_at: t };
+            await remember(worker, requestId, out, row.id);
+            return { finished: { ...row, outcome: args.outcome, completed_at: t }, out };
         });
-        await publishCompleted(finished, evidence);
-        return { task_id: finished.id, status: finished.outcome, revision: Number(finished.revision) };
+        if (result.replay) return result.replay;
+        await publishCompleted(result.finished, evidence);
+        return result.out;
     }
 
     const toolHandlers = {
@@ -463,7 +505,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
                 if (isNotification) return null;
                 return rpcResult(id, {
                     content: [{ type: 'text', text: `${err.code}: ${err.message}` }],
-                    structuredContent: { ok: false, error: err.code, message: err.message },
+                    structuredContent: { ok: false, error: err.code, message: err.message, ...(err.details || {}) },
                     isError: true,
                 });
             }

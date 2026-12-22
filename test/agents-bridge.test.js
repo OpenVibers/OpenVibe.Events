@@ -114,6 +114,123 @@ t('progress renews the lease; submit needs the exact revision and publishes once
     assert.strictEqual(read.body.result_body, 'PR #1');
 });
 
+t('a repeated verdict with a different request_id is refused as already_submitted with the stored outcome', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const wA = serviceToken('verdict-a', ['events.agents.work']);
+        const wB = serviceToken('verdict-b', ['events.agents.work']);
+        const enq = await enqueue('verdict', { n: 1 }, 'verdict-enq');
+        const claimed = (await call(wA, 'claim_tasks', { limit: 1 })).structuredContent.tasks[0];
+        assert.strictEqual(claimed.task_id, enq.body.task_id);
+        const submit = {
+            claim_token: claimed.claim_token, revision: 1, outcome: 'completed', body: 'original result',
+            evidence: { model: 'm', effort: 'high', run_ref: 'run-1' }, request_id: 'verdict-submit-1',
+        };
+        const first = await call(wA, 'submit_result', submit);
+        assert.deepStrictEqual(first.structuredContent, { task_id: claimed.task_id, status: 'completed', revision: 1 });
+        const completed = async () => await h.store.db.prepare(`SELECT payload FROM events WHERE event_type = 'agents.task.completed'`).all();
+        assert.strictEqual((await completed()).length, 1, 'published once');
+        // Replaying the same request_id answers the stored result and publishes nothing.
+        const replay = await call(wA, 'submit_result', submit);
+        assert.deepStrictEqual(replay.structuredContent, first.structuredContent, 'same request_id replays');
+        assert.strictEqual((await completed()).length, 1, 'replay publishes nothing');
+        // A different request_id on the finished task, even with another outcome and body, is refused
+        // with the stored outcome and never counts or publishes the second verdict.
+        const refused = await call(wA, 'submit_result', {
+            ...submit, request_id: 'verdict-submit-2', outcome: 'unverified', body: 'changed result',
+            evidence: { model: 'm2', effort: 'low', run_ref: 'run-2' },
+        });
+        assert.strictEqual(refused.isError, true, JSON.stringify(refused));
+        assert.strictEqual(refused.structuredContent.error, 'already_submitted');
+        assert.strictEqual(refused.structuredContent.task_id, claimed.task_id);
+        assert.strictEqual(refused.structuredContent.status, 'completed', 'stored status is returned, not the new outcome');
+        assert.strictEqual(refused.structuredContent.outcome, 'completed');
+        assert.strictEqual(refused.structuredContent.revision, 1);
+        assert.strictEqual((await completed()).length, 1, 'refused resubmit publishes nothing');
+        const read = await request(h.base, 'GET', `/internal/agent-tasks/${claimed.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.status, 'completed');
+        assert.strictEqual(read.body.result_body, 'original result');
+        // A finished token still belongs to its own worker only.
+        assert.strictEqual(toolErr(await call(wB, 'submit_result', {
+            ...submit, claim_token: claimed.claim_token, request_id: 'verdict-other',
+        })), 'wrong_worker');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('overlapping and repeated submit receipts settle once with identical terminal receipts', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const w = serviceToken('overlap-w', ['events.agents.work']);
+        const events = async () => await h.store.db.prepare(`SELECT payload FROM events WHERE event_type = 'agents.task.completed'`).all();
+        const claimNew = async (tag) => {
+            const enq = await enqueue('overlap', { tag }, `overlap-enq-${tag}`);
+            const claimed = (await call(w, 'claim_tasks', { limit: 1 })).structuredContent.tasks[0];
+            assert.strictEqual(claimed.task_id, enq.body.task_id);
+            return claimed;
+        };
+        const base = (claim, overrides = {}) => ({
+            claim_token: claim.claim_token, revision: 1, outcome: 'completed', body: `result ${claim.task_id}`,
+            evidence: { model: 'm', effort: 'high', run_ref: `run-${claim.task_id}` }, ...overrides,
+        });
+        // Overlapping identical retries answer the same stored response and settle once.
+        const c1 = await claimNew('same');
+        const s1 = base(c1, { request_id: 'overlap-same' });
+        const [r1, r2] = await Promise.all([call(w, 'submit_result', s1), call(w, 'submit_result', s1)]);
+        assert.ok(!r1.isError && !r2.isError, JSON.stringify([r1, r2]));
+        assert.deepStrictEqual(r1.structuredContent, { task_id: c1.task_id, status: 'completed', revision: 1 });
+        assert.deepStrictEqual(r2.structuredContent, r1.structuredContent);
+        assert.strictEqual((await events()).length, 1, 'one settlement event');
+        // The same request_id with a changed terminal receipt is refused, not replayed.
+        const changed = await call(w, 'submit_result', { ...s1, body: 'changed result' });
+        assert.strictEqual(changed.isError, true, JSON.stringify(changed));
+        assert.strictEqual(changed.structuredContent.error, 'request_conflict');
+        assert.strictEqual((await events()).length, 1);
+        let read = await request(h.base, 'GET', `/internal/agent-tasks/${c1.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.result_body, s1.body);
+        // Reusing that request_id on another task is refused before settling it.
+        const c2 = await claimNew('other');
+        const reused = await call(w, 'submit_result', base(c2, { request_id: 'overlap-same' }));
+        assert.strictEqual(reused.isError, true, JSON.stringify(reused));
+        assert.strictEqual(reused.structuredContent.error, 'request_conflict');
+        read = await request(h.base, 'GET', `/internal/agent-tasks/${c2.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.status, 'claimed', 'the second task was not settled');
+        assert.strictEqual((await events()).length, 1);
+        // Overlapping distinct request_ids: one settles, the other is refused as already_submitted.
+        const s2 = base(c2, { request_id: 'overlap-distinct-1' });
+        const t2 = base(c2, { request_id: 'overlap-distinct-2' });
+        const [d1, d2] = await Promise.all([call(w, 'submit_result', s2), call(w, 'submit_result', t2)]);
+        const dErrs = [d1, d2].filter((r) => r.isError);
+        const dOks = [d1, d2].filter((r) => !r.isError);
+        assert.strictEqual(dOks.length, 1, 'exactly one distinct request settles');
+        assert.strictEqual(dErrs.length, 1);
+        assert.strictEqual(dErrs[0].structuredContent.error, 'already_submitted');
+        assert.strictEqual(dErrs[0].structuredContent.task_id, c2.task_id);
+        assert.strictEqual(dErrs[0].structuredContent.status, 'completed');
+        assert.strictEqual(dErrs[0].structuredContent.outcome, 'completed');
+        assert.strictEqual((await events()).length, 2);
+        // Overlapping same request_id with different terminal receipts: one settles, the other conflicts.
+        const c3 = await claimNew('diff');
+        const x1 = base(c3, { request_id: 'overlap-same-id', body: 'first writing' });
+        const x2 = base(c3, { request_id: 'overlap-same-id', body: 'second writing' });
+        const [o1, o2] = await Promise.all([call(w, 'submit_result', x1), call(w, 'submit_result', x2)]);
+        const winner = [o1, o2].find((r) => !r.isError);
+        const loser = [o1, o2].find((r) => r.isError);
+        assert.ok(winner && loser, JSON.stringify([o1, o2]));
+        assert.strictEqual(loser.structuredContent.error, 'request_conflict');
+        assert.strictEqual((await events()).length, 3, 'one settlement for the differing overlap');
+        read = await request(h.base, 'GET', `/internal/agent-tasks/${c3.task_id}`, { token: enqueueTok });
+        assert.ok(read.body.result_body === x1.body || read.body.result_body === x2.body, 'stored body is the winner receipt');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('task state log keeps queued, built, imported, merged and deployed separate with source and exact commit', async () => {
     const saved = h;
     h = await boot();
