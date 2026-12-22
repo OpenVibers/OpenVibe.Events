@@ -49,7 +49,7 @@ These four are `internal` in `openvibe-contracts` (never granted to developer ap
 
 Sandbox tokens (`env: sandbox`, developer apps only) are accepted only on the developer-app routes; every other route answers `401 token.sandbox_refused`. App tokens are never judged on a first-party capability: an app token on an operator route is a `403`.
 
-The agent task bridge at `/mcp/agents` has its own worker credential, separate from the JSON API tokens: either a first-party OpenVibe.Network service token holding `events.agents.work` (developer-app tokens are never workers), or the scoped OAuth token for `client_id` `dot` with the `agents.tasks` scope. The loopback enqueue side `/internal/agent-tasks` takes a service token holding `events.agents.enqueue` only.
+The agent task bridge at `/mcp/agents` has its own worker credential, separate from the JSON API tokens: either a first-party OpenVibe.Network service token holding `events.agents.work` (developer-app tokens are never workers), or the scoped OAuth token for `client_id` `dot` with the `agents.tasks` scope. The loopback enqueue side `/internal/agent-tasks` takes a service token holding `events.agents.enqueue` only. An enqueued task may name a `scope_key`, a string `<repo>:<branch>` (a GitHub repository name, folded to lower case, one colon, then a git branch name; anything else is `400 agents.invalid_scope_key`): while one live claim holds that key, no other task with it is handed out, so a branch has one worker at a time, and the key's tasks go out oldest first without holding back other keys' work; a submitted or expired lease frees it. Each task keeps an append-only state log: queued is recorded at enqueue with the optional enqueue `source` (default `enqueue`) and `head_sha`, and `POST /internal/agent-tasks/:id/states` records a real source's `{ state: built|imported|merged|deployed, source, head_sha }` (exact 40- or 64-character commit) as a separate row; a repeated receipt at the same state, source and commit is stored once, earlier rows never change, and `GET /internal/agent-tasks/:id` returns the ordered `state_log`.
 
 Errors are RFC 9457 problem+json (`openvibe-contracts` `http.problem`) with a stable `code`.
 
@@ -145,7 +145,7 @@ Pull consumers: start with `GET /api/v1/events?topic=media.vod.*&limit=100`, the
 
 Events is the bus, so two of its columns name a person: the `actor` (the SubjectRef of whoever caused the event) and the `subject` (what the event is about). `server/account-data.js` answers the two account topics for them:
 
-- **Export** (`network.account.export_requested`): the person's part carries the envelope of the events they caused and the events about them (`id`, `seq`, `event_type`, `source`, `subject_type`, `subject_id`, `visibility`, `project_id`, `occurred_at`, `received_at`) — never the payload, which is the publishing service's record and may name other people. The replay tier's rows are in the part too (`events-replay.json`).
+- **Export** (`network.account.export_requested`): the person's part carries the envelope of the events they caused and the events about them (`id`, `seq`, `event_type`, `source`, `subject_type`, `subject_id`, `visibility`, `project_id`, `occurred_at`, `received_at`) — never the payload, which is the publishing service's record and may name other people. The replay tier's rows are in the part too (`events-replay.json`). Each file (`events.json`, `events-replay.json`, `agent-tasks.json`) holds at most the SDK's row limit (5,000), newest first with the event id breaking a tie (tasks oldest first); each section reads one row more than that, and a file the limit cut is named in the part's `truncated` list, so the person's README says which file is incomplete. Exactly 5,000 rows is complete and marks nothing; a section that fails to read fails the part, so Events redelivers it instead of sending it without that file.
 - **Deletion** (`network.account.deleted`): the events the person caused and the events about them become tombstones, exactly as a redaction does: the payload goes and the actor becomes the producer, so no person stays linked to them. The envelope keeps its id, seq, type and timestamps, so the log stays continuous and the replay tier stays in step; a subject that is the person becomes the producer too. The tombstone's `redacted_by` is the bare `account-deletion`, never the person's id. Both tiers are answered, rows a producer had already redacted included (their redaction stands, the subject is scrubbed). Tombstones an earlier erasure marked `account-deletion:<subject>` are finished by the next erasure in both tiers, and the read, realtime, replay and delivery envelope strips such a marker meanwhile.
 
 The route is `POST /internal/events`, signed (v2) and loopback only, mounted by `server/app.js`; `server/index.js` creates the two subscriptions at boot with `startSubscriptions` (`EVENTS_EVENTS_URL`, `EVENTS_EVENTS_SECRET` and the service's own OAuth client). Without the secret the route is off and the account events do not reach Events. The receipts of what it applied are in `account_data_events` (migration 0010), so a redelivered export or deletion changes nothing. `test/account-data.test.js` asserts `uncovered()` is empty, so a new table with a person column fails CI until it is covered or exempted with a reason.
@@ -472,7 +472,7 @@ implemented service.
 Part of the [OpenVibe network](https://openvibe.network). Built in the open by [OpenVibers](https://github.com/OpenVibers).
 
 <!-- versions:start -->
-- openvibe-contracts: v0.484.0
-- openvibe-sdk: v0.227.0
-- openvibe-shared: v4.486.0
+- openvibe-contracts: v0.487.0
+- openvibe-sdk: v0.237.0
+- openvibe-shared: v4.490.0
 <!-- versions:end -->

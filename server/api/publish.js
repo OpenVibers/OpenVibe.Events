@@ -26,6 +26,11 @@
  * Usage (server/usage.js): an app's stored events count toward its project's events.app.publish in
  * insertBatch's transaction; a request refused with a problem counts as one error, sampled with its
  * code, status and trace id (and the event id, when one event was refused).
+ *
+ * Public publication events (server/publication-guard.js): a public blog.post.published or blog.post.updated must be
+ * exactly that registered type, from its owner, about a pst_ post, with its pinned payload, for a post that is itself
+ * public (403 events.publication_visibility otherwise; a listable noindex post stays public); unpublished, deleted
+ * and a look-alike type under the same prefix are never public (403 events.publication_not_registered).
  */
 const crypto = require('crypto');
 const express = require('express');
@@ -33,6 +38,7 @@ const { validate, http, catalog } = require('openvibe-contracts');
 const { StoreError } = require('../store');
 const { CAPS } = require('../auth');
 const { parseDirective } = require('../redaction');
+const { checkPublicPublication } = require('../publication-guard');
 
 // A public/subject stream would permanently link identities through replay. These snapshots
 // are for first-party services only; even the user receives their current state from Network.
@@ -146,6 +152,8 @@ function publishRouter({ config, store, auth, worker, realtime, limits, fabric =
                 return { status: 403, code: 'events.activity_site', detail: `${env.source} may not publish ai.activity for site "${env.payload && env.payload.site}"` };
             }
         }
+        const publication = checkPublicPublication(env);
+        if (publication) return publication;
         if (env.event_type === USERNAME_CHANGE || env.event_type === 'network.user.updated') {
             if (principal.service !== 'network' || env.visibility !== 'internal') {
                 return { status: 403, code: 'events.identity_visibility', detail: 'Network user snapshots are internal only' };

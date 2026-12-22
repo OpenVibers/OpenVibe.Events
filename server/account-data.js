@@ -61,23 +61,43 @@ function payloadActorIs(row, subject) {
 
 const PAYLOAD_ACTOR = `((payload::jsonb -> 'actor' ->> 'type' = 'user' AND payload::jsonb -> 'actor' ->> 'id' = $1) OR payload::jsonb -> 'actor' ->> 'subject_id' = $1 OR (jsonb_typeof(payload::jsonb -> 'actor') = 'string' AND payload::jsonb ->> 'actor' = $1))`;
 
-/** The events that name the person, in the hot store. */
-async function hotRows(db, subject) {
+/** Newest first, the record id breaking a tie, so a cut at the cap is the same cut every time. */
+const newestFirst = (a, b) => (Number(b.received_at) - Number(a.received_at)) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
+
+/** The events that name the person, in the hot store: at most `limit` of them, newest first. */
+async function hotRows(db, subject, limit) {
     return await db.many(
         `SELECT ${ENVELOPE.join(', ')} FROM events
          WHERE (actor::jsonb ->> 'type' = 'user' AND actor::jsonb ->> 'id' = $1) OR (subject_type = 'user' AND subject_id = $1) OR ${PAYLOAD_ACTOR}
-         ORDER BY received_at DESC LIMIT ${ROW_LIMIT}`, [subject]);
+         ORDER BY received_at DESC, id DESC LIMIT ${Number(limit)}`, [subject]);
 }
 
-/** The events that name the person, in the replay tier: the actor lives in the packed body, so the rows are opened.
- *  Rows a producer already redacted are included, as in the hot store: their envelope may still be about the person. */
-async function archivedRows(db, subject) {
+const ARCHIVE_PAGE = 1000;
+const MAYBE_THEIRS = `(redacted_at IS NULL OR (subject_type = 'user' AND subject_id = $1))`;
+
+/**
+ * The events that name the person, in the replay tier: the actor lives in the packed body, so the rows are opened.
+ * Read newest first a page at a time, stopping once `limit` of the person's rows are found (all of them without one).
+ * A tombstone's actor and payload are the producer's, so a redacted row is the person's only when its envelope is still
+ * about them (its subject columns), as in the hot store.
+ */
+async function archivedRows(db, subject, limit = Infinity) {
     const out = [];
-    for (const a of await db.many('SELECT * FROM events_archive')) {
-        const r = archive.unpack(a);
-        if (namesPerson(r, subject)) out.push(r);
+    let after = null;
+    while (out.length < limit) {
+        const page = after
+            ? await db.many(`SELECT * FROM events_archive WHERE ${MAYBE_THEIRS} AND (received_at < $2 OR (received_at = $2 AND id < $3))
+                ORDER BY received_at DESC, id DESC LIMIT ${ARCHIVE_PAGE}`, [subject, after.received_at, after.id])
+            : await db.many(`SELECT * FROM events_archive WHERE ${MAYBE_THEIRS} ORDER BY received_at DESC, id DESC LIMIT ${ARCHIVE_PAGE}`, [subject]);
+        for (const a of page) {
+            const r = archive.unpack(a);
+            const theirs = r.redacted_at == null ? namesPerson(r, subject) : subjectIs(r, subject);
+            if (theirs && out.length < limit) out.push(r);
+        }
+        if (page.length < ARCHIVE_PAGE) break;
+        after = page[page.length - 1];
     }
-    return out;
+    return out.sort(newestFirst);
 }
 
 /** The row names the person: as its actor, its subject, its payload's actor. */
@@ -122,25 +142,41 @@ async function updateArchived(t, e) {
         [archive.pack(e), e.redacted_at, e.subject_type, e.subject_id, e.id]);
 }
 
-/** The person's part of an account export: the envelope of the events they caused and the events about them. */
-async function extraExport(db, subject) {
-    const hot = await hotRows(db, subject);
-    const files = [];
-    if (hot.length) files.push({ name: 'events.json', content: hot });
-    const archived = await archivedRows(db, subject);
-    if (archived.length) {
-        files.push({
-            name: 'events-replay.json',
-            content: archived.slice(0, ROW_LIMIT).map((r) => Object.fromEntries(ENVELOPE.map((c) => [c, r[c] === undefined ? null : r[c]]))),
-        });
-    }
-    // Agent-bridge tasks this person claimed: ids and outcomes only, never payloads or result bodies
-    // (the publisher's record, as with event payloads above).
-    const tasks = await db.many(
-        `SELECT id, kind, status, revision, outcome, created_at, completed_at FROM agent_tasks
-         WHERE claimed_by = $1 ORDER BY created_at LIMIT ${ROW_LIMIT}`, [subject]);
-    if (tasks.length) files.push({ name: 'agent-tasks.json', content: tasks });
-    return files;
+/**
+ * One export file from a section read with one row more than the cap: the extra row only proves that the cap cut the
+ * section, so the file says so (truncated) and the README names it. Exactly `cap` rows is complete; no rows, no file.
+ */
+function section(name, rows, cap, shape = (r) => r) {
+    if (!rows.length) return null;
+    return { name, content: rows.slice(0, cap).map(shape), truncated: rows.length > cap };
+}
+
+/**
+ * The person's part of an account export: the envelope of the events they caused and the events about them, in the
+ * hot store and the replay tier, and the agent tasks they claimed. Each section is cut at the SDK's row limit; a
+ * section that fails to read throws, so the export is retried instead of sent without it.
+ *
+ * The sections are read in one read-only REPEATABLE READ transaction, so every read sees the same snapshot. Under the
+ * default READ COMMITTED each statement had its own: a retention prune (store.js moveBatch) committing between the hot
+ * read and the replay read put the moved events in both files, and read the other way round in neither.
+ */
+async function extraExport(db, subject, { rowLimit = ROW_LIMIT } = {}) {
+    const cap = Number(rowLimit) || ROW_LIMIT;
+    const envelope = (r) => Object.fromEntries(ENVELOPE.map((c) => [c, r[c] === undefined ? null : r[c]]));
+    return await db.tx(async (t) => {
+        const hot = await hotRows(t, subject, cap + 1);
+        const archived = await archivedRows(t, subject, cap + 1);
+        // Agent-bridge tasks this person claimed: ids and outcomes only, never payloads or result bodies
+        // (the publisher's record, as with event payloads above).
+        const tasks = await t.many(
+            `SELECT id, kind, status, revision, outcome, created_at, completed_at FROM agent_tasks
+             WHERE claimed_by = $1 ORDER BY created_at, id LIMIT ${cap + 1}`, [subject]);
+        return [
+            section('events.json', hot, cap),
+            section('events-replay.json', archived, cap, envelope),
+            section('agent-tasks.json', tasks, cap),
+        ].filter(Boolean);
+    }, { isolation: 'repeatable read', readOnly: true });
 }
 
 /** Turn the person's events into tombstones, as a redaction does: the payload goes, the actor becomes the producer. */
