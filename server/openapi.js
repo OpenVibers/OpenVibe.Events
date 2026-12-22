@@ -168,11 +168,12 @@ for (const [action, enabled] of [['disable', false], ['enable', true]]) {
         operationId: `${action}Subscription`, summary: `${enabled ? 'Enable' : 'Disable'} a subscription`, tags: ['subscriptions'], security: [...SERVICE, ...APP],
         parameters: [path('id', str({ pattern: '^sub_[0-9A-HJKMNP-TV-Z]{26}$' }))],
         ...(enabled ? {
-            description: 'The events published while it was paused: missed "keep" (default) counts them, "deliver" queues them once (at most 10000 a call), "discard" drops them.',
+            description: 'The events published while it was paused: missed "keep" (default) counts them, "deliver" queues them once (at most 1000 a call; complete false means call again), "discard" drops them. expired (moved to the replay tier) and pruned (gone) ones cannot be delivered and keep the gap open until a discard. The resume and the choice are one transaction.',
             requestBody: body({ type: 'object', properties: { missed: { type: 'string', enum: ['keep', 'deliver', 'discard'] } } }, false),
         } : {}),
         responses: { 200: json('The subscription', enabled ? { allOf: [subscription, { type: 'object', properties: { missed: nullable('object', { properties: {
-            action: { type: 'string', enum: ['kept', 'queued', 'discarded'] }, events: integer({ minimum: 0 }), complete: { type: 'boolean' } } }) } }] } : subscription),
+            action: { type: 'string', enum: ['kept', 'queued', 'discarded'] }, events: integer({ minimum: 0 }), complete: { type: 'boolean' },
+            expired: integer({ minimum: 0 }), pruned: integer({ minimum: 0 }) } }) } }] } : subscription),
         ...errors(enabled ? [401, 403, 404, 422, 429] : [401, 403, 404, 429]) },
     });
 }

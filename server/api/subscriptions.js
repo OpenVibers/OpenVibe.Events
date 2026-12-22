@@ -169,24 +169,30 @@ function subscriptionsRouter({ config, store, auth, dnsLookup, limits, worker = 
     });
 
     // enable { missed?: 'keep' | 'deliver' | 'discard' }: the events published while it was paused had no delivery for it.
-    // 'keep' (the default) only reports them, 'deliver' queues them (at most 10000 a call; `complete: false` means call
-    // again), 'discard' drops them on purpose. `missed` is null when no gap is known. Never logs an event or a person.
+    // 'keep' (the default) only counts them, 'deliver' queues them (at most 1000 a call; `complete: false` with events
+    // left means call again), 'discard' drops them on purpose; `expired`/`pruned` are the ones retention took first, which
+    // keep the gap open until a discard. `missed` is null when no gap is known. The resume and the choice are one
+    // transaction (store.resumeSubscription): a failure leaves the subscription paused and its gap intact, answered as a
+    // 500 problem, never a hung request. Never logs an event or a person.
     const MISSED = ['keep', 'deliver', 'discard'];
     const toggle = limits('events.subscription.toggle', change);
     for (const [action, enabled] of [['disable', false], ['enable', true]]) {
-        router.post(`/api/v1/subscriptions/:id/${action}`, guard, toggle, async (req, res) => {
-            if (enabled && await subscribeRevoked(req, res)) return;
-            const missed = enabled && req.body && req.body.missed !== undefined ? req.body.missed : 'keep';
-            if (!MISSED.includes(missed)) {
-                return http.sendProblem(res, 422, 'events.bad_request', { detail: 'missed is keep, deliver or discard', ctx: req.ov });
+        router.post(`/api/v1/subscriptions/:id/${action}`, guard, toggle, async (req, res, next) => {
+            try {
+                if (enabled && await subscribeRevoked(req, res)) return;
+                const missed = enabled && req.body && req.body.missed !== undefined ? req.body.missed : 'keep';
+                if (!MISSED.includes(missed)) {
+                    return http.sendProblem(res, 422, 'events.bad_request', { detail: 'missed is keep, deliver or discard', ctx: req.ov });
+                }
+                const sub = await own(req, res);
+                if (!sub) return;
+                if (!enabled) return res.json(subscriptionView(await store.setSubscriptionEnabled(sub.id, false)));
+                const out = await store.resumeSubscription(sub.id, missed);
+                if (out.missed && out.missed.action === 'queued' && out.missed.events) worker?.kick();
+                res.json({ ...subscriptionView(out.subscription), missed: out.missed });
+            } catch (err) {
+                next(err);
             }
-            const sub = await own(req, res);
-            if (!sub) return;
-            const view = subscriptionView(await store.setSubscriptionEnabled(sub.id, enabled));
-            if (!enabled) return res.json(view);
-            const out = await store.resolveMissed(sub, missed);
-            if (out && out.action === 'queued' && out.events) worker?.kick();
-            res.json({ ...view, missed: out });
         });
     }
 
