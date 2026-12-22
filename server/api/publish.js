@@ -27,9 +27,10 @@
  * insertBatch's transaction; a request refused with a problem counts as one error, sampled with its
  * code, status and trace id (and the event id, when one event was refused).
  *
- * Public publication events (server/publication-guard.js): a public blog.post.published must be exactly that
- * registered type with its pinned payload, for a post that is itself public (403 events.publication_visibility
- * otherwise); a look-alike type under the same prefix is never public (403 events.publication_not_registered).
+ * Public publication events (server/publication-guard.js): a public blog.post.published or blog.post.updated must be
+ * exactly that registered type, from its owner, about a pst_ post, with its pinned payload, for a post that is itself
+ * public (403 events.publication_visibility otherwise; a listable noindex post stays public); unpublished, deleted
+ * and a look-alike type under the same prefix are never public (403 events.publication_not_registered).
  */
 const express = require('express');
 const { validate, http, catalog } = require('openvibe-contracts');
