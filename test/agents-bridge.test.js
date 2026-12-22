@@ -161,6 +161,148 @@ t('a repeated verdict with a different request_id is refused as already_submitte
     }
 });
 
+t('overlapping and repeated submit receipts settle once with identical terminal receipts', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const w = serviceToken('overlap-w', ['events.agents.work']);
+        const events = async () => await h.store.db.prepare(`SELECT payload FROM events WHERE event_type = 'agents.task.completed'`).all();
+        const claimNew = async (tag) => {
+            const enq = await enqueue('overlap', { tag }, `overlap-enq-${tag}`);
+            const claimed = (await call(w, 'claim_tasks', { limit: 1 })).structuredContent.tasks[0];
+            assert.strictEqual(claimed.task_id, enq.body.task_id);
+            return claimed;
+        };
+        const base = (claim, overrides = {}) => ({
+            claim_token: claim.claim_token, revision: 1, outcome: 'completed', body: `result ${claim.task_id}`,
+            evidence: { model: 'm', effort: 'high', run_ref: `run-${claim.task_id}` }, ...overrides,
+        });
+        // Overlapping identical retries answer the same stored response and settle once.
+        const c1 = await claimNew('same');
+        const s1 = base(c1, { request_id: 'overlap-same' });
+        const [r1, r2] = await Promise.all([call(w, 'submit_result', s1), call(w, 'submit_result', s1)]);
+        assert.ok(!r1.isError && !r2.isError, JSON.stringify([r1, r2]));
+        assert.deepStrictEqual(r1.structuredContent, { task_id: c1.task_id, status: 'completed', revision: 1 });
+        assert.deepStrictEqual(r2.structuredContent, r1.structuredContent);
+        assert.strictEqual((await events()).length, 1, 'one settlement event');
+        // The same request_id with a changed terminal receipt is refused, not replayed.
+        const changed = await call(w, 'submit_result', { ...s1, body: 'changed result' });
+        assert.strictEqual(changed.isError, true, JSON.stringify(changed));
+        assert.strictEqual(changed.structuredContent.error, 'request_conflict');
+        assert.strictEqual((await events()).length, 1);
+        let read = await request(h.base, 'GET', `/internal/agent-tasks/${c1.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.result_body, s1.body);
+        // Reusing that request_id on another task is refused before settling it.
+        const c2 = await claimNew('other');
+        const reused = await call(w, 'submit_result', base(c2, { request_id: 'overlap-same' }));
+        assert.strictEqual(reused.isError, true, JSON.stringify(reused));
+        assert.strictEqual(reused.structuredContent.error, 'request_conflict');
+        read = await request(h.base, 'GET', `/internal/agent-tasks/${c2.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.status, 'claimed', 'the second task was not settled');
+        assert.strictEqual((await events()).length, 1);
+        // Overlapping distinct request_ids: one settles, the other is refused as already_submitted.
+        const s2 = base(c2, { request_id: 'overlap-distinct-1' });
+        const t2 = base(c2, { request_id: 'overlap-distinct-2' });
+        const [d1, d2] = await Promise.all([call(w, 'submit_result', s2), call(w, 'submit_result', t2)]);
+        const dErrs = [d1, d2].filter((r) => r.isError);
+        const dOks = [d1, d2].filter((r) => !r.isError);
+        assert.strictEqual(dOks.length, 1, 'exactly one distinct request settles');
+        assert.strictEqual(dErrs.length, 1);
+        assert.strictEqual(dErrs[0].structuredContent.error, 'already_submitted');
+        assert.strictEqual(dErrs[0].structuredContent.task_id, c2.task_id);
+        assert.strictEqual(dErrs[0].structuredContent.status, 'completed');
+        assert.strictEqual(dErrs[0].structuredContent.outcome, 'completed');
+        assert.strictEqual((await events()).length, 2);
+        // Overlapping same request_id with different terminal receipts: one settles, the other conflicts.
+        const c3 = await claimNew('diff');
+        const x1 = base(c3, { request_id: 'overlap-same-id', body: 'first writing' });
+        const x2 = base(c3, { request_id: 'overlap-same-id', body: 'second writing' });
+        const [o1, o2] = await Promise.all([call(w, 'submit_result', x1), call(w, 'submit_result', x2)]);
+        const winner = [o1, o2].find((r) => !r.isError);
+        const loser = [o1, o2].find((r) => r.isError);
+        assert.ok(winner && loser, JSON.stringify([o1, o2]));
+        assert.strictEqual(loser.structuredContent.error, 'request_conflict');
+        assert.strictEqual((await events()).length, 3, 'one settlement for the differing overlap');
+        read = await request(h.base, 'GET', `/internal/agent-tasks/${c3.task_id}`, { token: enqueueTok });
+        assert.ok(read.body.result_body === x1.body || read.body.result_body === x2.body, 'stored body is the winner receipt');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('task state log keeps queued, built, imported, merged and deployed separate with source and exact commit', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const base = '0'.repeat(40);
+        const enq = await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n: 42 }, request_id: 'state-enq', source: 'codes', head_sha: base },
+        });
+        assert.strictEqual(enq.status, 201, enq.text);
+        const id = enq.body.task_id;
+        const get = async () => await request(h.base, 'GET', `/internal/agent-tasks/${id}`, { token: enqueueTok });
+        const postState = async (target, body) => await request(h.base, 'POST', `/internal/agent-tasks/${target}/states`, { token: enqueueTok, body });
+        const first = await get();
+        assert.strictEqual(first.status, 200, first.text);
+        assert.strictEqual(first.body.state_log.length, 1);
+        assert.strictEqual(first.body.state_log[0].state, 'queued');
+        assert.strictEqual(first.body.state_log[0].source, 'codes');
+        assert.strictEqual(first.body.state_log[0].head_sha, base);
+        assert.ok(!Number.isNaN(Date.parse(first.body.state_log[0].recorded_at)), 'recorded_at is a timestamp');
+        const built = await postState(id, { state: 'built', source: 'codes/worker', head_sha: 'a'.repeat(40) });
+        assert.strictEqual(built.status, 201, built.text);
+        assert.strictEqual(built.body.state, 'built');
+        assert.strictEqual(built.body.source, 'codes/worker');
+        assert.strictEqual(built.body.head_sha, 'a'.repeat(40));
+        const imported = await postState(id, { state: 'imported', source: 'dot-importer', head_sha: 'a'.repeat(40) });
+        assert.strictEqual(imported.status, 201, imported.text);
+        assert.notStrictEqual(imported.body.seq, built.body.seq, 'the same commit stays a separate state row');
+        const merged = await postState(id, { state: 'merged', source: 'github', head_sha: 'b'.repeat(40) });
+        assert.strictEqual(merged.status, 201, merged.text);
+        const deployed = await postState(id, { state: 'deployed', source: 'deploy:live', head_sha: 'b'.repeat(40) });
+        assert.strictEqual(deployed.status, 201, deployed.text);
+        assert.notStrictEqual(deployed.body.seq, merged.body.seq, 'merge and deploy stay separate even on the same commit');
+        // A retry of the same receipt stores nothing new and returns the first row; a later build at a
+        // newer commit appends a second built row without touching the first.
+        const replay = await postState(id, { state: 'imported', source: 'dot-importer', head_sha: 'a'.repeat(40) });
+        assert.strictEqual(replay.status, 200, replay.text);
+        assert.strictEqual(replay.body.seq, imported.body.seq);
+        assert.strictEqual(replay.body.recorded_at, imported.body.recorded_at);
+        const rebuilt = await postState(id, { state: 'built', source: 'codes/worker', head_sha: 'c'.repeat(40) });
+        assert.strictEqual(rebuilt.status, 201, rebuilt.text);
+        const log = (await get()).body.state_log;
+        assert.deepStrictEqual(log.map((x) => x.state), ['queued', 'built', 'imported', 'merged', 'deployed', 'built']);
+        assert.deepStrictEqual(log.map((x) => x.head_sha), [base, 'a'.repeat(40), 'a'.repeat(40), 'b'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)]);
+        assert.strictEqual(log[1].seq, built.body.seq);
+        assert.strictEqual(log[1].source, 'codes/worker');
+        // Invalid states, sources, commits and unknown tasks are refused without adding a row.
+        const before = log.length;
+        const badState = await postState(id, { state: 'reviewed', source: 'github', head_sha: 'b'.repeat(40) });
+        assert.strictEqual(badState.status, 400, badState.text);
+        assert.strictEqual(badState.body.code, 'agents.invalid_state');
+        const badSource = await postState(id, { state: 'built', source: 'bad source', head_sha: 'd'.repeat(40) });
+        assert.strictEqual(badSource.status, 400, badSource.text);
+        assert.strictEqual(badSource.body.code, 'agents.invalid_source');
+        for (const head_sha of ['abc123', 'g'.repeat(40), undefined]) {
+            const badSha = await postState(id, { state: 'built', source: 'github', head_sha });
+            assert.strictEqual(badSha.status, 400, badSha.text);
+            assert.strictEqual(badSha.body.code, 'agents.invalid_head_sha');
+        }
+        const missing = await postState('task_missing', { state: 'built', source: 'github', head_sha: 'd'.repeat(40) });
+        assert.strictEqual(missing.status, 404, missing.text);
+        assert.strictEqual(missing.body.code, 'agents.not_found');
+        const workerDenied = await request(h.base, 'POST', `/internal/agent-tasks/${id}/states`, {
+            token: worker, body: { state: 'built', source: 'github', head_sha: 'd'.repeat(40) },
+        });
+        assert.strictEqual(workerDenied.status, 403, workerDenied.text);
+        assert.strictEqual((await get()).body.state_log.length, before, 'refused reports leave the append-only log unchanged');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('at most 6 active leases per worker', async () => {
     const w2 = serviceToken('dot2', ['events.agents.work']);
     for (let i = 0; i < 8; i++) await enqueue('bulk', { i }, `bulk-${i}`);
