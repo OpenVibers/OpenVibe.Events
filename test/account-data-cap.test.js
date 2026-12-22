@@ -132,8 +132,6 @@ const ids = (f) => f.content.map((r) => r.id);
         await assert.rejects(() => broken.exportPart(UNDER), /replay tier unreachable/);
         const sent = [];
         const send = async (path, body) => { sent.push({ path, body }); return { ok: true, status: 200 }; };
-        await d.db.exec(`CREATE TABLE IF NOT EXISTS account_data_events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, subject TEXT NOT NULL,
-            outcome JSONB, applied_at TIMESTAMPTZ NOT NULL DEFAULT now(), sent_at TIMESTAMPTZ)`);
         const ev = { event_type: 'network.account.export_requested', source: 'network', payload: { export_id: 'exp_01JZ0000000000000000000EX1', subject: UNDER } };
         await assert.rejects(() => broken.apply(ev, { send }), /replay tier unreachable/);
         assert.strictEqual(sent.length, 0, 'no part without the replay tier is sent');
