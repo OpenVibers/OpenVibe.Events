@@ -37,7 +37,10 @@ t('published events show as counts by service, public types and the latest publi
         envelope('live', { event_type: 'live.stream.started', visibility: 'public' }),
         envelope('live', { event_type: 'live.internal.tick', visibility: 'internal' }),
     ]) assert.ok([200, 201, 202].includes((await post(live, ev)).status));
-    assert.ok([200, 201, 202].includes((await post(blog, envelope('blog', { event_type: 'blog.post.published', visibility: 'public', subject: { type: 'post', id: 'p1', revision: 1 } }))).status));
+    assert.ok([200, 201, 202].includes((await post(blog, envelope('blog', {
+        event_type: 'blog.post.published', visibility: 'public', subject: { type: 'post', id: 'pst_01JAB2C3D4E5F6G7H8J9K0MNPS', revision: 1 },
+        payload: { canonical_url: 'https://openvibe.blog/@openvibe/p1', publication_state: 'published', indexability: { decision: 'index', reasons: [] }, blog: { id: 'blg_01JAB2C3D4E5F6G7H8J9K0MNPS', handle: 'openvibe' }, visibility: 'public' },
+    }))).status));
 
     // A fresh reader (the app's own keeps its answer five minutes).
     const stats = await createHomeStats({ store: h.store, log: { warn() {} } }).read();
