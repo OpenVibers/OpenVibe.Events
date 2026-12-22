@@ -23,6 +23,9 @@
  * while one live claim holds a key, no other task with that key is handed out — not to another
  * worker, not twice in one batch. Finishing or an expired lease frees the key; a unique index on
  * claimed rows refuses a racing second owner (the loser gets scope_contended and claims again).
+ * A task's queued, built, imported, merged and deployed states live in an append-only per-task log
+ * (`agent_task_states`): queued is recorded at enqueue, other states by the real source with its
+ * exact head SHA through POST /internal/agent-tasks/:id/states; GET includes the whole state_log.
  *
  * Auth, two modes for the worker tools:
  *   - a first-party service token holding events.agents.work (the tests' and internal pullers' mode;
@@ -47,6 +50,9 @@ const SCOPE_BRANCH_PART_RE = /^[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*$/;
 const SCOPE_KEY_MAX = 200;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const OUTCOMES = ['completed', 'unverified', 'blocked'];
+const TASK_STATES = ['queued', 'built', 'imported', 'merged', 'deployed'];
+const SOURCE_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,99}$/;
+const HEAD_SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
 const PROTOCOL_VERSION = '2024-11-05';
 
 class ToolError extends Error {
@@ -57,6 +63,8 @@ class ToolError extends Error {
 }
 
 const hashToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
+const parseSource = (value) => (typeof value === 'string' && SOURCE_RE.test(value) ? value : null);
+const parseHeadSha = (value) => (typeof value === 'string' && HEAD_SHA_RE.test(value) ? value.toLowerCase() : null);
 const newClaimToken = () => crypto.randomBytes(32).toString('hex');
 const iso = (ms) => new Date(ms).toISOString();
 
@@ -178,7 +186,21 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         enqueueReplay: db.prepare(`SELECT * FROM agent_tasks WHERE enqueue_request_id = ?`),
         enqueueAdd: db.prepare(`INSERT INTO agent_tasks (id, kind, payload, status, revision, enqueue_request_id, scope_key, created_at, updated_at)
             VALUES (?, ?, ?, 'queued', 1, ?, ?, ?, ?)`),
+        stateAdd: db.prepare(`INSERT INTO agent_task_states (task_id, state, source, head_sha, recorded_at)
+            VALUES (?, ?, ?, ?, ?) RETURNING seq, state, source, head_sha, recorded_at`),
+        stateGet: db.prepare(`SELECT seq, state, source, head_sha, recorded_at FROM agent_task_states
+            WHERE task_id = ? AND state = ? AND source = ? AND head_sha = ?`),
+        stateLog: db.prepare(`SELECT seq, state, source, head_sha, recorded_at FROM agent_task_states
+            WHERE task_id = ? ORDER BY seq`),
     };
+
+    const stateView = (row) => ({
+        seq: Number(row.seq),
+        state: row.state,
+        source: row.source,
+        head_sha: row.head_sha || null,
+        recorded_at: iso(row.recorded_at),
+    });
 
     const descriptor = (row, token) => ({
         task_id: row.id,
@@ -491,15 +513,49 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             if (requestId !== null && (requestId.length < 1 || requestId.length > 128)) return http.sendProblem(res, 400, 'agents.invalid_request_id', { detail: 'request_id must be 1..128 characters' });
             const scopeKey = body.scope_key == null ? null : parseScopeKey(body.scope_key);
             if (body.scope_key != null && scopeKey === null) return http.sendProblem(res, 400, 'agents.invalid_scope_key', { detail: 'scope_key must be a string <repo>:<branch> of at most 200 characters: a GitHub repository name, one colon, then a git branch name (letters, digits and . _ + @ - in /-separated parts)' });
+            const source = body.source == null ? 'enqueue' : parseSource(body.source);
+            if (source === null) return http.sendProblem(res, 400, 'agents.invalid_source', { detail: 'source must be 1..100 characters naming the real source: letters, digits and . _ : @ / -' });
+            const headSha = body.head_sha == null ? null : parseHeadSha(body.head_sha);
+            if (body.head_sha != null && headSha === null) return http.sendProblem(res, 400, 'agents.invalid_head_sha', { detail: 'head_sha must be the exact 40- or 64-character hexadecimal commit SHA' });
             if (requestId) {
                 const existing = await q.enqueueReplay.get(requestId);
                 if (existing) return res.status(200).json({ task_id: existing.id, kind: existing.kind, scope_key: existing.scope_key || null, revision: Number(existing.revision), status: existing.status });
             }
             const id = ids.newId('task');
             const enqueuedAt = now();
-            await q.enqueueAdd.run(id, kind, payloadText, requestId, scopeKey, enqueuedAt, enqueuedAt);
+            await db.tx(async () => {
+                await q.enqueueAdd.run(id, kind, payloadText, requestId, scopeKey, enqueuedAt, enqueuedAt);
+                await q.stateAdd.get(id, 'queued', source, headSha, enqueuedAt);
+            });
             log.log(`[agents] task ${id} queued (kind ${kind}); no doorbell subscriber — the dot pulls on schedule`);
             return res.status(201).json({ task_id: id, kind, scope_key: scopeKey, revision: 1, status: 'queued' });
+        } catch (err) {
+            return next(err);
+        }
+    });
+    enqueueRouter.post('/:id/states', async (req, res, next) => {
+        try {
+            const body = req.body && typeof req.body === 'object' ? req.body : {};
+            if (!TASK_STATES.includes(body.state)) return http.sendProblem(res, 400, 'agents.invalid_state', { detail: `state must be one of ${TASK_STATES.join('|')}` });
+            const source = parseSource(body.source);
+            if (source === null) return http.sendProblem(res, 400, 'agents.invalid_source', { detail: 'source must be 1..100 characters naming the real source: letters, digits and . _ : @ / -' });
+            const headSha = parseHeadSha(body.head_sha);
+            if (headSha === null) return http.sendProblem(res, 400, 'agents.invalid_head_sha', { detail: 'head_sha must be the exact 40- or 64-character hexadecimal commit SHA' });
+            const task = await q.byId.get(String(req.params.id));
+            if (!task) return http.sendProblem(res, 404, 'agents.not_found', { detail: 'no such task' });
+            let row = await q.stateGet.get(task.id, body.state, source, headSha);
+            let status = 200;
+            if (!row) {
+                try {
+                    row = await q.stateAdd.get(task.id, body.state, source, headSha, now());
+                    status = 201;
+                } catch (err) {
+                    if (!err || err.code !== '23505') throw err;
+                    row = await q.stateGet.get(task.id, body.state, source, headSha);
+                }
+            }
+            if (!row) throw new Error('agent task state receipt disappeared after insert');
+            return res.status(status).json({ task_id: task.id, ...stateView(row) });
         } catch (err) {
             return next(err);
         }
@@ -508,6 +564,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         try {
             const row = await q.byId.get(String(req.params.id));
             if (!row) return http.sendProblem(res, 404, 'agents.not_found', { detail: 'no such task' });
+            const stateLog = (await q.stateLog.all(row.id)).map(stateView);
             return res.json({
                 task_id: row.id,
                 kind: row.kind,
@@ -521,6 +578,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
                 evidence: row.evidence ? JSON.parse(row.evidence) : null,
                 created_at: iso(row.created_at),
                 completed_at: row.completed_at == null ? null : iso(row.completed_at),
+                state_log: stateLog,
             });
         } catch (err) {
             return next(err);
