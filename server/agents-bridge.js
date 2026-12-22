@@ -19,7 +19,7 @@
  * rotates the batch's tokens and returns the same tasks still leased — the old tokens die);
  * submit/progress are idempotent by request_id (per worker, the stored answer replays and nothing
  * is published twice); enqueues are idempotent on their request_id. Claim tokens are stored hashed.
- * One owner per piece of work (plan card 28): a task may carry a scope_key (e.g. a repo and branch);
+ * One owner per piece of work (plan card 28): a task may carry a scope_key, `<repo>:<branch>`;
  * while one live claim holds a key, no other task with that key is handed out — not to another
  * worker, not twice in one batch. Finishing or an expired lease frees the key; a unique index on
  * claimed rows refuses a racing second owner (the loser gets scope_contended and claims again).
@@ -42,7 +42,9 @@ const { CAPS, allows } = require('./auth');
 const MAX_LEASES = 6;
 const MAX_BODY_BYTES = 64 * 1024;
 const KIND_RE = /^[a-z][a-z0-9_.-]{0,63}$/;
-const SCOPE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:\/@+-]{0,199}$/;
+const SCOPE_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const SCOPE_BRANCH_PART_RE = /^[A-Za-z0-9_+@-][A-Za-z0-9._+@-]*$/;
+const SCOPE_KEY_MAX = 200;
 const SUBJECT_RE = /^usr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const OUTCOMES = ['completed', 'unverified', 'blocked'];
 const PROTOCOL_VERSION = '2024-11-05';
@@ -57,6 +59,29 @@ class ToolError extends Error {
 const hashToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
 const newClaimToken = () => crypto.randomBytes(32).toString('hex');
 const iso = (ms) => new Date(ms).toISOString();
+
+/**
+ * The canonical scope_key, or null when the value is not one. Grammar: `<repo>:<branch>`, exactly one
+ * colon, at most 200 characters. The repo is a GitHub repository name (a letter or digit, then letters,
+ * digits, `.`, `_`, `-`; not `.git`-suffixed) and is folded to lower case, because GitHub names are
+ * case-blind and one repo must not get two owners by spelling. The branch is a git ref name kept as is:
+ * `/`-separated parts of letters, digits and `. _ + @ -`, no part empty or starting with `.` or ending in
+ * `.lock`, no `..`, not starting with `-`. Anything that is not a string (a number, an array, an object)
+ * is refused rather than coerced.
+ */
+function parseScopeKey(value) {
+    if (typeof value !== 'string' || value.length > SCOPE_KEY_MAX) return null;
+    const colon = value.indexOf(':');
+    if (colon < 0 || value.indexOf(':', colon + 1) >= 0) return null;
+    const repo = value.slice(0, colon);
+    const branch = value.slice(colon + 1);
+    if (!SCOPE_REPO_RE.test(repo) || /\.git$/i.test(repo) || /^\.+$/.test(repo)) return null;
+    if (!branch || branch.startsWith('-') || branch.includes('..') || branch === '@') return null;
+    for (const part of branch.split('/')) {
+        if (!SCOPE_BRANCH_PART_RE.test(part) || part.endsWith('.lock') || part.endsWith('.')) return null;
+    }
+    return `${repo.toLowerCase()}:${branch}`;
+}
 
 const TOOLS = [
     {
@@ -124,9 +149,15 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         expire: db.prepare(`UPDATE agent_tasks SET status = 'queued', claimed_by = NULL, claim_token_hash = NULL,
             lease_expires_at = NULL, updated_at = ? WHERE status = 'claimed' AND lease_expires_at <= ?`),
         activeCount: db.prepare(`SELECT COUNT(*)::int AS n FROM agent_tasks WHERE status = 'claimed' AND claimed_by = ?`),
-        // Queued tasks whose scope_key no live claim holds (expired leases were requeued just before).
-        queued: db.prepare(`SELECT * FROM agent_tasks t WHERE t.status = 'queued' AND (t.scope_key IS NULL OR NOT EXISTS (
-            SELECT 1 FROM agent_tasks c WHERE c.status = 'claimed' AND c.scope_key = t.scope_key))
+        // Claimable tasks: no key, or the oldest queued task of a key no live claim holds (expired leases
+        // were requeued just before). Only the head of each key is a candidate, so LIMIT counts work that
+        // can really be handed out: a second task on a key never takes the slot of another key's task.
+        // A head another claim has locked is skipped, and its followers stay out because the head is
+        // still queued in this statement's view, so a racing claim cannot take the key's second task.
+        queued: db.prepare(`SELECT * FROM agent_tasks t WHERE t.status = 'queued' AND (t.scope_key IS NULL OR (
+            NOT EXISTS (SELECT 1 FROM agent_tasks c WHERE c.status = 'claimed' AND c.scope_key = t.scope_key)
+            AND NOT EXISTS (SELECT 1 FROM agent_tasks e WHERE e.status = 'queued' AND e.scope_key = t.scope_key
+                AND (e.created_at < t.created_at OR (e.created_at = t.created_at AND e.id < t.id)))))
             ORDER BY t.created_at, t.id LIMIT ? FOR UPDATE OF t SKIP LOCKED`),
         byToken: db.prepare(`SELECT * FROM agent_tasks WHERE claim_token_hash = ? FOR UPDATE`),
         byId: db.prepare(`SELECT * FROM agent_tasks WHERE id = ?`),
@@ -257,12 +288,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             const rows = await q.queued.all(want);
             const out = [];
             const ids = [];
-            const held = new Set();
             for (const row of rows) {
-                if (row.scope_key) {
-                    if (held.has(row.scope_key)) continue;   // one owner per key, even within a batch
-                    held.add(row.scope_key);
-                }
                 const token = newClaimToken();
                 const lease = t + leaseMs;
                 await q.claim.run(worker, hashToken(token), lease, t, row.id);
@@ -463,8 +489,8 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             if (Buffer.byteLength(payloadText) > MAX_BODY_BYTES) return http.sendProblem(res, 400, 'agents.payload_too_large', { detail: `payload must serialize to at most ${MAX_BODY_BYTES} bytes` });
             const requestId = body.request_id == null ? null : String(body.request_id);
             if (requestId !== null && (requestId.length < 1 || requestId.length > 128)) return http.sendProblem(res, 400, 'agents.invalid_request_id', { detail: 'request_id must be 1..128 characters' });
-            const scopeKey = body.scope_key == null ? null : String(body.scope_key);
-            if (scopeKey !== null && !SCOPE_KEY_RE.test(scopeKey)) return http.sendProblem(res, 400, 'agents.invalid_scope_key', { detail: 'scope_key must be 1..200 characters: letters, digits and . _ : / @ + -' });
+            const scopeKey = body.scope_key == null ? null : parseScopeKey(body.scope_key);
+            if (body.scope_key != null && scopeKey === null) return http.sendProblem(res, 400, 'agents.invalid_scope_key', { detail: 'scope_key must be a string <repo>:<branch> of at most 200 characters: a GitHub repository name, one colon, then a git branch name (letters, digits and . _ + @ - in /-separated parts)' });
             if (requestId) {
                 const existing = await q.enqueueReplay.get(requestId);
                 if (existing) return res.status(200).json({ task_id: existing.id, kind: existing.kind, scope_key: existing.scope_key || null, revision: Number(existing.revision), status: existing.status });
