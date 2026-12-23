@@ -412,6 +412,38 @@ t('one owner per scope_key: contended, same-batch, freed by submit and by an exp
     }
 });
 
+t('a claim retried with the same request_id gets the same leased tasks back, not a second set', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const enq = async (n, key) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n }, scope_key: key },
+        })).body;
+        const a = await enq(1, 'OpenVibe.Codes:feat/a');
+        const b = await enq(2, 'OpenVibe.Codes:feat/b');
+        const w = serviceToken('claim-retry', ['events.agents.work']);
+        const first = (await call(w, 'claim_tasks', { limit: 1, request_id: 'pull-1' })).structuredContent.tasks;
+        assert.deepStrictEqual(first.map((x) => x.task_id), [a.task_id]);
+        // The answer was lost; the worker retries the same call.
+        const retry = (await call(w, 'claim_tasks', { limit: 1, request_id: 'pull-1' })).structuredContent.tasks;
+        assert.deepStrictEqual(retry.map((x) => x.task_id), [a.task_id], 'the retry hands out nothing new');
+        assert.notStrictEqual(retry[0].claim_token, first[0].claim_token, 'the token is rotated');
+        assert.strictEqual(retry[0].scope_key, 'openvibe.codes:feat/a');
+        assert.strictEqual(toolErr(await call(w, 'get_task', { claim_token: first[0].claim_token })), 'claim_not_found');
+        assert.strictEqual((await call(w, 'get_task', { claim_token: retry[0].claim_token })).structuredContent.task_id, a.task_id);
+        const readB = await request(h.base, 'GET', `/internal/agent-tasks/${b.task_id}`, { token: enqueueTok });
+        assert.strictEqual(readB.body.status, 'queued', 'feat/b was not leased behind the worker\'s back');
+        // The claim's request_id is not a progress or submit receipt.
+        assert.strictEqual(toolErr(await call(w, 'report_progress', { claim_token: retry[0].claim_token, request_id: 'pull-1' })), 'request_conflict');
+        // A new request_id is a new pull.
+        const next = (await call(w, 'claim_tasks', { limit: 1, request_id: 'pull-2' })).structuredContent.tasks;
+        assert.deepStrictEqual(next.map((x) => x.task_id), [b.task_id]);
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('scope_key has one grammar, <repo>:<branch>: other types and shapes are refused, never coerced into a key', async () => {
     const saved = h;
     h = await boot();
