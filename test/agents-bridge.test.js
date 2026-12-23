@@ -346,6 +346,75 @@ t('an enqueue retry that loses the race to its first try answers that task with 
     }
 });
 
+t('a report_progress retry that loses the race to its first try answers the stored renewal, not request_conflict', async () => {
+    // The twin of the enqueue race: two report_progress tries with one request_id both miss the stored answer, the
+    // first commits, and the later one's insert of the same (worker, request_id) is refused. This wraps the stored
+    // answer lookup so the first try commits right after the retry's lookup missed, on PGlite and PostgreSQL alike.
+    const testdb = await require('./db').testDb();
+    const db = testdb.db;
+    const prepare = db.prepare.bind(db);
+    let firstAnswer = null;
+    let claimToken = null;
+    db.prepare = (text) => {
+        const stmt = prepare(text);
+        if (!/FROM agent_requests WHERE worker = \? AND request_id = \?/.test(text)) return stmt;
+        const wrapped = Object.create(stmt);
+        wrapped.get = async (who, requestId) => {
+            const row = await stmt.get(who, requestId);
+            if (!row && requestId === 'race-prog' && !firstAnswer) {
+                firstAnswer = await call(worker, 'report_progress', { claim_token: claimToken, request_id: 'race-prog-first' });
+                await prepare(`INSERT INTO agent_requests (worker, request_id, response, created_at) VALUES (?, ?, ?, 1)`)
+                    .run(who, requestId, JSON.stringify(firstAnswer.structuredContent));
+            }
+            return row;
+        };
+        return wrapped;
+    };
+    const saved = h;
+    h = await boot({ db });
+    try {
+        await enqueue('fix', null, 'race-prog-task');
+        claimToken = (await call(worker, 'claim_tasks', {})).structuredContent.tasks[0].claim_token;
+        const retry = await call(worker, 'report_progress', { claim_token: claimToken, request_id: 'race-prog' });
+        assert.ok(firstAnswer, 'the first try ran inside the window');
+        assert.notStrictEqual(retry.isError, true, JSON.stringify(retry));
+        assert.deepStrictEqual(retry.structuredContent, firstAnswer.structuredContent, 'the retry answers what its first try stored');
+        const later = await call(worker, 'report_progress', { claim_token: claimToken, request_id: 'race-prog' });
+        assert.deepStrictEqual(later.structuredContent, firstAnswer.structuredContent, 'the same answer a later retry gets');
+    } finally {
+        await h.stop();
+        await testdb.close();
+        h = saved;
+    }
+});
+
+t('claim_tasks tries sent at once with one batch_id all answer the same batch: no 500, no empty answer beside it', async () => {
+    // On PostgreSQL concurrent tries with one batch_id both missed the stored batch and claimed side by side: one
+    // stored the batch, the others answered 500 on its key or an empty batch while the tasks stayed leased unseen.
+    const saved = h;
+    h = await boot();
+    try {
+        for (let round = 0; round < 4; round++) {
+            for (let i = 0; i < 2; i++) await enqueue('fix', { round, i }, `batch-race-${round}-${i}`);
+            const answers = await Promise.all(Array.from({ length: 3 }, () => rpc(worker, 'tools/call', { name: 'claim_tasks', arguments: { batch_id: `batch-race-${round}`, limit: 2 } })));
+            const sets = answers.map((r) => {
+                assert.strictEqual(r.status, 200, r.text);
+                assert.notStrictEqual(r.body.result.isError, true, JSON.stringify(r.body.result));
+                return r.body.result.structuredContent.tasks.map((x) => x.task_id).sort().join(',');
+            });
+            assert.strictEqual(sets[0].split(',').length, 2, `round ${round}: the batch holds both tasks`);
+            assert.deepStrictEqual(sets, [sets[0], sets[0], sets[0]], `round ${round}: every try answers the one batch`);
+            const live = await rpc(worker, 'tools/call', { name: 'claim_tasks', arguments: { batch_id: `batch-race-${round}` } });
+            for (const x of live.body.result.structuredContent.tasks) {
+                await call(worker, 'submit_result', { claim_token: x.claim_token, revision: 1, outcome: 'blocked', body: 'done', evidence: { model: 'm', effort: 'e', run_ref: 'r' } });
+            }
+        }
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('at most 6 active leases per worker', async () => {
     const w2 = serviceToken('dot2', ['events.agents.work']);
     for (let i = 0; i < 8; i++) await enqueue('bulk', { i }, `bulk-${i}`);

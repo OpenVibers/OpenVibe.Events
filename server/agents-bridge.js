@@ -58,6 +58,7 @@ const TASK_STATES = ['queued', 'built', 'imported', 'merged', 'deployed'];
 const SOURCE_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,99}$/;
 const HEAD_SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
 const PROTOCOL_VERSION = '2024-11-05';
+const BATCH_LOCK_CLASS = 4554; // the advisory lock class for claim batches (two-key form: apart from bigint locks)
 
 class ToolError extends Error {
     constructor(code, message, details = null) {
@@ -185,6 +186,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE id = ?`),
         batchById: db.prepare(`SELECT * FROM agent_batches WHERE batch_id = ?`),
         batchMine: db.prepare(`SELECT * FROM agent_batches WHERE worker = ? AND batch_id = ?`),
+        batchLock: db.prepare(`SELECT pg_advisory_xact_lock(${BATCH_LOCK_CLASS}, hashtext(?)) AS locked`),
         batchAdd: db.prepare(`INSERT INTO agent_batches (worker, batch_id, task_ids, created_at) VALUES (?, ?, ?, ?)`),
         requestGet: db.prepare(`SELECT response FROM agent_requests WHERE worker = ? AND request_id = ?`),
         requestAdd: db.prepare(`INSERT INTO agent_requests (worker, request_id, response, created_at) VALUES (?, ?, ?, ?)`),
@@ -294,6 +296,9 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
 
     async function claimInTx(worker, batchId, limit) {
         return await db.tx(async () => {
+            // One claim per batch_id at a time: a retry sent while its first try is still claiming waits for it and
+            // then replays that batch, instead of claiming beside it (an empty answer, or a 500 on the batch key).
+            if (batchId) await q.batchLock.get(batchId);
             const t = now();
             await q.expire.run(t, t);
             if (batchId) {
@@ -353,16 +358,24 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         const requestId = args.request_id == null ? null : String(args.request_id);
         const replay = await replayOf(worker, requestId);
         if (replay) return replay;
-        const response = await db.tx(async () => {
-            const row = await claimedRow(worker, args.claim_token);
-            const t = now();
-            const lease = t + leaseMs;
-            await q.renew.run(lease, t, row.id);
-            const out = { task_id: row.id, lease_expires_at: iso(lease) };
-            await remember(worker, requestId, out);
-            return out;
-        });
-        return response;
+        try {
+            return await db.tx(async () => {
+                const row = await claimedRow(worker, args.claim_token);
+                const t = now();
+                const lease = t + leaseMs;
+                await q.renew.run(lease, t, row.id);
+                const out = { task_id: row.id, lease_expires_at: iso(lease) };
+                await remember(worker, requestId, out);
+                return out;
+            });
+        } catch (err) {
+            // A retry racing its first try: both missed the stored answer, the first committed, and the unique
+            // (worker, request_id) key refused this one (its renewal rolled back). Answer as a later retry would.
+            if (!requestId || !(err instanceof ToolError) || err.code !== 'request_conflict') throw err;
+            const stored = await replayOf(worker, requestId);
+            if (!stored) throw err;
+            return stored;
+        }
     }
 
     /** Publish agents.task.completed@1 internally (the usage rollup's shape). Kept outside the submit transaction:
