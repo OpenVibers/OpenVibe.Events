@@ -17,7 +17,6 @@
 const assert = require('assert');
 const { suite, appToken, request, cursorAt } = require('./helpers');
 const { buildWorld } = require('./security-world');
-const crawler = require('./security-crawl');
 
 const t = suite('security-private');
 let w;
@@ -57,7 +56,16 @@ t('pull reads: each caller gets exactly its scope, by every topic pattern and ev
 t('realtime: visibility by viewer, replayed from the start, app events never streamed', async () => {
     const { tok, ids } = w;
     const topics = encodeURIComponent('live.*,network.notification.*,app.*');
-    const open = async (headers = {}, extra = '') => crawler.hit(w.base, 'GET', `/realtime/stream?topics=${topics}&last_event_id=${await cursorAt(w.h, 0)}${extra}`, { headers, streamMs: 400 });
+    // The stream replayed from the start, read for 400 ms and then cut.
+    const open = async (headers = {}, extra = '') => {
+        const ac = new AbortController();
+        const res = await fetch(`${w.base}/realtime/stream?topics=${topics}&last_event_id=${await cursorAt(w.h, 0)}${extra}`, { headers, signal: ac.signal });
+        const stop = setTimeout(() => ac.abort(), 400);
+        let text = '';
+        try { for await (const chunk of res.body) text += Buffer.from(chunk).toString('utf8'); } catch { /* cut */ }
+        clearTimeout(stop);
+        return { status: res.status, text };
+    };
     const cases = [
         ['anonymous', {}, '', ['public']],
         ['x by ticket', {}, `&ticket=${w.realtimeTicket({ subjectId: ids.x })}`, ['public', 'subjectX']],
