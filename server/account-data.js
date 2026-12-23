@@ -59,17 +59,40 @@ function payloadActorIs(row, subject) {
     return a.subject_id === subject || (a.type === 'user' && a.id === subject);
 }
 
-const PAYLOAD_ACTOR = `((payload::jsonb -> 'actor' ->> 'type' = 'user' AND payload::jsonb -> 'actor' ->> 'id' = $1) OR payload::jsonb -> 'actor' ->> 'subject_id' = $1 OR (jsonb_typeof(payload::jsonb -> 'actor') = 'string' AND payload::jsonb ->> 'actor' = $1))`;
+/**
+ * The hot rows that may name the person: by the actor or subject column, or by a payload whose text holds their id
+ * (payloadActorIs then decides). The payload is never cast to jsonb here: PostgreSQL's jsonb refuses text that JSON
+ * accepts (a "\u0000" escape any publisher, a developer app included, may send), and one such row anywhere in the
+ * table failed every export and erasure.
+ */
+const HOT_CANDIDATE = `((actor::jsonb ->> 'type' = 'user' AND actor::jsonb ->> 'id' = $1) OR (subject_type = 'user' AND subject_id = $1) OR strpos(payload, $1) > 0)`;
 
 /** Newest first, the record id breaking a tie, so a cut at the cap is the same cut every time. */
 const newestFirst = (a, b) => (Number(b.received_at) - Number(a.received_at)) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
 
-/** The events that name the person, in the hot store: at most `limit` of them, newest first. */
+const HOT_PAGE = 1000;
+
+/**
+ * The events that name the person, in the hot store: at most `limit` of them, newest first. The candidates are read a
+ * page at a time and kept when they name the person (namesPerson), so a payload that only mentions the id elsewhere
+ * neither enters the export nor shortens the cut at `limit`.
+ */
 async function hotRows(db, subject, limit) {
-    return await db.many(
-        `SELECT ${ENVELOPE.join(', ')} FROM events
-         WHERE (actor::jsonb ->> 'type' = 'user' AND actor::jsonb ->> 'id' = $1) OR (subject_type = 'user' AND subject_id = $1) OR ${PAYLOAD_ACTOR}
-         ORDER BY received_at DESC, id DESC LIMIT ${Number(limit)}`, [subject]);
+    const out = [];
+    let after = null;
+    while (out.length < limit) {
+        const cols = [...ENVELOPE, 'actor', 'payload'].join(', ');
+        const page = after
+            ? await db.many(`SELECT ${cols} FROM events WHERE ${HOT_CANDIDATE} AND (received_at < $2 OR (received_at = $2 AND id < $3))
+                ORDER BY received_at DESC, id DESC LIMIT ${HOT_PAGE}`, [subject, after.received_at, after.id])
+            : await db.many(`SELECT ${cols} FROM events WHERE ${HOT_CANDIDATE} ORDER BY received_at DESC, id DESC LIMIT ${HOT_PAGE}`, [subject]);
+        for (const r of page) {
+            if (namesPerson(r, subject) && out.length < limit) out.push(Object.fromEntries(ENVELOPE.map((c) => [c, r[c] === undefined ? null : r[c]])));
+        }
+        if (page.length < HOT_PAGE) break;
+        after = page[page.length - 1];
+    }
+    return out;
 }
 
 const ARCHIVE_PAGE = 1000;
@@ -103,6 +126,17 @@ async function archivedRows(db, subject, limit = Infinity) {
 /** The row names the person: as its actor, its subject, its payload's actor. */
 function namesPerson(r, subject) {
     return actorIs(r, subject) || subjectIs(r, subject) || payloadActorIs(r, subject);
+}
+
+/**
+ * Whom erasing `subjects` erases in replay row `r`: one of them it names ({ who, mine: true }), else the person an older
+ * erasure marker names ({ who, mine: false }); null when neither.
+ */
+function replayTarget(r, subjects) {
+    const older = olderMarkerSubject(r);
+    const subject = subjects.find((s) => namesPerson(r, s) || older === s);
+    if (subject) return { who: subject, mine: true };
+    return older ? { who: older, mine: false } : null;
 }
 
 /** The person an older erasure marker (`account-deletion:<subject>`) names, or null. */
@@ -184,8 +218,9 @@ async function extraErase(t, subjects, counts) {
     const now = Date.now();
     for (const subject of subjects) {
         // Her events, and the tombstones an older erasure of her left with her id in the marker.
-        const hot = await t.many(`SELECT * FROM events WHERE (actor::jsonb ->> 'type' = 'user' AND actor::jsonb ->> 'id' = $1) OR (subject_type = 'user' AND subject_id = $1) OR ${PAYLOAD_ACTOR} OR redacted_by = $2 FOR UPDATE`,
-            [subject, redaction.OLD_ERASURE_PREFIX + subject]);
+        const marker = redaction.OLD_ERASURE_PREFIX + subject;
+        const hot = (await t.many(`SELECT * FROM events WHERE ${HOT_CANDIDATE} OR redacted_by = $2 FOR UPDATE`, [subject, marker]))
+            .filter((r) => namesPerson(r, subject) || r.redacted_by === marker);
         for (const r of hot) await updateHot(t, erasedRow(r, subject, now));
         counts.add(counts.erased, 'events', hot.length);
         // The agent bridge's own rows naming this person as a worker: batches and idempotency records go;
@@ -208,16 +243,29 @@ async function extraErase(t, subjects, counts) {
     for (const r of await t.many(`SELECT * FROM events WHERE redacted_by LIKE '${redaction.OLD_ERASURE_PREFIX}%' FOR UPDATE`)) {
         await updateHot(t, erasedRow(r, olderMarkerSubject(r), now));
     }
-    // The replay tier, in one pass: the body holds the actor and the marker, so its rows are opened, tombstoned and
-    // packed again. Rows a producer already redacted are included (their subject column may still be the person).
+    // The replay tier: the body holds the actor and the marker, so its rows are opened a page at a time (never the
+    // whole tier in memory), tombstoned and packed again. Rows a producer already redacted are included (their subject
+    // column may still be the person). A row the page names is read again under its lock before it is written: another
+    // erasure (or a redaction) may have rewritten it since the page was read, and writing the page's copy back would
+    // undo that — an erasure running beside this one would get its person back as the tombstone's subject.
     let replayed = 0;
-    for (const a of await t.many('SELECT * FROM events_archive')) {
-        const r = archive.unpack(a);
-        const older = olderMarkerSubject(r);
-        const subject = subjects.find((s) => namesPerson(r, s) || older === s);
-        if (subject) replayed += 1;
-        const who = subject || older;
-        if (who) await updateArchived(t, erasedRow(r, who, now));
+    let after = null;
+    for (;;) {
+        const page = after
+            ? await t.many(`SELECT * FROM events_archive WHERE received_at < $1 OR (received_at = $1 AND id < $2)
+                ORDER BY received_at DESC, id DESC LIMIT ${ARCHIVE_PAGE}`, [after.received_at, after.id])
+            : await t.many(`SELECT * FROM events_archive ORDER BY received_at DESC, id DESC LIMIT ${ARCHIVE_PAGE}`);
+        for (const a of page) {
+            if (!replayTarget(archive.unpack(a), subjects)) continue;
+            const locked = await t.maybe('SELECT * FROM events_archive WHERE id = $1 FOR UPDATE', [a.id]);
+            const r = locked && archive.unpack(locked);
+            const target = r && replayTarget(r, subjects);
+            if (!target) continue;
+            if (target.mine) replayed += 1;
+            await updateArchived(t, erasedRow(r, target.who, now));
+        }
+        if (page.length < ARCHIVE_PAGE) break;
+        after = page[page.length - 1];
     }
     counts.add(counts.erased, 'events_replay', replayed);
 }
