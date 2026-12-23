@@ -190,6 +190,8 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         batchAdd: db.prepare(`INSERT INTO agent_batches (worker, batch_id, task_ids, created_at) VALUES (?, ?, ?, ?)`),
         requestGet: db.prepare(`SELECT response FROM agent_requests WHERE worker = ? AND request_id = ?`),
         requestAdd: db.prepare(`INSERT INTO agent_requests (worker, request_id, response, created_at) VALUES (?, ?, ?, ?)`),
+        // One claim per (worker, request_id) at a time, held to the end of the transaction (PgBouncer-safe).
+        requestLock: db.prepare(`SELECT pg_advisory_xact_lock(hashtextextended(?::text, 0))`),
         enqueueReplay: db.prepare(`SELECT * FROM agent_tasks WHERE enqueue_request_id = ?`),
         enqueueAdd: db.prepare(`INSERT INTO agent_tasks (id, kind, payload, status, revision, enqueue_request_id, scope_key, created_at, updated_at)
             VALUES (?, ?, ?, 'queued', 1, ?, ?, ?, ?)`),
@@ -284,8 +286,12 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             if (!Number.isInteger(args.limit) || args.limit < 1) throw new ToolError('invalid_params', 'limit must be a positive whole number');
             limit = Math.min(args.limit, MAX_LEASES);
         }
-        const requestId = args.request_id == null ? null : String(args.request_id);
-        if (requestId !== null && (requestId.length < 1 || requestId.length > 128)) throw new ToolError('invalid_params', 'request_id must be 1..128 characters');
+        // A claim's request_id keys a replay, so it is taken as the schema says, a string: coerced, {} and {"n":2}
+        // were one key ('[object Object]') and a new pull replayed the last one, rotating its tokens.
+        const requestId = args.request_id == null ? null : args.request_id;
+        if (requestId !== null && (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 128)) {
+            throw new ToolError('invalid_params', 'request_id must be a string of 1..128 characters');
+        }
         try {
             return await claimInTx(worker, batchId, limit, batchId ? null : requestId);
         } catch (err) {
@@ -313,8 +319,12 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
     // A claim's request_id (sent without a batch_id) keys a replay the way a batch_id does: a retry after a lost
     // answer gets the same leased tasks back instead of a second set, which would sit leased to nobody who
     // knows of them and hold their scope_key until the lease ran out. Only task ids are stored, never tokens.
+    // A retry that arrives while the first claim is still open (its client timed out) waits for it on a lock of
+    // the pair, then reads what it stored: without the lock it saw no record yet, skipped the first claim's locked
+    // tasks and answered an empty list, or claimed others and was refused as request_conflict at the insert.
     async function claimInTx(worker, batchId, limit, requestId) {
         return await db.tx(async () => {
+            if (requestId) await q.requestLock.get(`agents.claim\n${worker}\n${requestId}`);
             const t = now();
             await q.expire.run(t, t);
             if (requestId) {

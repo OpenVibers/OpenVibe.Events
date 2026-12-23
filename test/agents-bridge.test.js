@@ -444,6 +444,30 @@ t('a claim retried with the same request_id gets the same leased tasks back, not
     }
 });
 
+t('a claim\'s request_id is a string: other types are refused, never coerced into one replay key', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const enq = async (n) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n } },
+        })).body;
+        const a = await enq(1);
+        const w = serviceToken('claim-types', ['events.agents.work']);
+        const first = (await call(w, 'claim_tasks', { limit: 1, request_id: 'pull-1' })).structuredContent.tasks;
+        assert.deepStrictEqual(first.map((x) => x.task_id), [a.task_id]);
+        await enq(2);
+        // Two different ids that coerce to the same text ('[object Object]'), and other non-strings.
+        for (const bad of [{}, { n: 2 }, ['pull-1'], 7, true]) {
+            assert.strictEqual(toolErr(await call(w, 'claim_tasks', { limit: 1, request_id: bad })), 'invalid_params', JSON.stringify(bad));
+        }
+        assert.strictEqual((await call(w, 'get_task', { claim_token: first[0].claim_token })).structuredContent.task_id, a.task_id,
+            'a refused claim rotated nothing');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('scope_key has one grammar, <repo>:<branch>: other types and shapes are refused, never coerced into a key', async () => {
     const saved = h;
     h = await boot();
