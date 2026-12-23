@@ -114,6 +114,195 @@ t('progress renews the lease; submit needs the exact revision and publishes once
     assert.strictEqual(read.body.result_body, 'PR #1');
 });
 
+t('a repeated verdict with a different request_id is refused as already_submitted with the stored outcome', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const wA = serviceToken('verdict-a', ['events.agents.work']);
+        const wB = serviceToken('verdict-b', ['events.agents.work']);
+        const enq = await enqueue('verdict', { n: 1 }, 'verdict-enq');
+        const claimed = (await call(wA, 'claim_tasks', { limit: 1 })).structuredContent.tasks[0];
+        assert.strictEqual(claimed.task_id, enq.body.task_id);
+        const submit = {
+            claim_token: claimed.claim_token, revision: 1, outcome: 'completed', body: 'original result',
+            evidence: { model: 'm', effort: 'high', run_ref: 'run-1' }, request_id: 'verdict-submit-1',
+        };
+        const first = await call(wA, 'submit_result', submit);
+        assert.deepStrictEqual(first.structuredContent, { task_id: claimed.task_id, status: 'completed', revision: 1 });
+        const completed = async () => await h.store.db.prepare(`SELECT payload FROM events WHERE event_type = 'agents.task.completed'`).all();
+        assert.strictEqual((await completed()).length, 1, 'published once');
+        // Replaying the same request_id answers the stored result and publishes nothing.
+        const replay = await call(wA, 'submit_result', submit);
+        assert.deepStrictEqual(replay.structuredContent, first.structuredContent, 'same request_id replays');
+        assert.strictEqual((await completed()).length, 1, 'replay publishes nothing');
+        // A different request_id on the finished task, even with another outcome and body, is refused
+        // with the stored outcome and never counts or publishes the second verdict.
+        const refused = await call(wA, 'submit_result', {
+            ...submit, request_id: 'verdict-submit-2', outcome: 'unverified', body: 'changed result',
+            evidence: { model: 'm2', effort: 'low', run_ref: 'run-2' },
+        });
+        assert.strictEqual(refused.isError, true, JSON.stringify(refused));
+        assert.strictEqual(refused.structuredContent.error, 'already_submitted');
+        assert.strictEqual(refused.structuredContent.task_id, claimed.task_id);
+        assert.strictEqual(refused.structuredContent.status, 'completed', 'stored status is returned, not the new outcome');
+        assert.strictEqual(refused.structuredContent.outcome, 'completed');
+        assert.strictEqual(refused.structuredContent.revision, 1);
+        assert.strictEqual((await completed()).length, 1, 'refused resubmit publishes nothing');
+        const read = await request(h.base, 'GET', `/internal/agent-tasks/${claimed.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.status, 'completed');
+        assert.strictEqual(read.body.result_body, 'original result');
+        // A finished token still belongs to its own worker only.
+        assert.strictEqual(toolErr(await call(wB, 'submit_result', {
+            ...submit, claim_token: claimed.claim_token, request_id: 'verdict-other',
+        })), 'wrong_worker');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('overlapping and repeated submit receipts settle once with identical terminal receipts', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const w = serviceToken('overlap-w', ['events.agents.work']);
+        const events = async () => await h.store.db.prepare(`SELECT payload FROM events WHERE event_type = 'agents.task.completed'`).all();
+        const claimNew = async (tag) => {
+            const enq = await enqueue('overlap', { tag }, `overlap-enq-${tag}`);
+            const claimed = (await call(w, 'claim_tasks', { limit: 1 })).structuredContent.tasks[0];
+            assert.strictEqual(claimed.task_id, enq.body.task_id);
+            return claimed;
+        };
+        const base = (claim, overrides = {}) => ({
+            claim_token: claim.claim_token, revision: 1, outcome: 'completed', body: `result ${claim.task_id}`,
+            evidence: { model: 'm', effort: 'high', run_ref: `run-${claim.task_id}` }, ...overrides,
+        });
+        // Overlapping identical retries answer the same stored response and settle once.
+        const c1 = await claimNew('same');
+        const s1 = base(c1, { request_id: 'overlap-same' });
+        const [r1, r2] = await Promise.all([call(w, 'submit_result', s1), call(w, 'submit_result', s1)]);
+        assert.ok(!r1.isError && !r2.isError, JSON.stringify([r1, r2]));
+        assert.deepStrictEqual(r1.structuredContent, { task_id: c1.task_id, status: 'completed', revision: 1 });
+        assert.deepStrictEqual(r2.structuredContent, r1.structuredContent);
+        assert.strictEqual((await events()).length, 1, 'one settlement event');
+        // The same request_id with a changed terminal receipt is refused, not replayed.
+        const changed = await call(w, 'submit_result', { ...s1, body: 'changed result' });
+        assert.strictEqual(changed.isError, true, JSON.stringify(changed));
+        assert.strictEqual(changed.structuredContent.error, 'request_conflict');
+        assert.strictEqual((await events()).length, 1);
+        let read = await request(h.base, 'GET', `/internal/agent-tasks/${c1.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.result_body, s1.body);
+        // Reusing that request_id on another task is refused before settling it.
+        const c2 = await claimNew('other');
+        const reused = await call(w, 'submit_result', base(c2, { request_id: 'overlap-same' }));
+        assert.strictEqual(reused.isError, true, JSON.stringify(reused));
+        assert.strictEqual(reused.structuredContent.error, 'request_conflict');
+        read = await request(h.base, 'GET', `/internal/agent-tasks/${c2.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.status, 'claimed', 'the second task was not settled');
+        assert.strictEqual((await events()).length, 1);
+        // Overlapping distinct request_ids: one settles, the other is refused as already_submitted.
+        const s2 = base(c2, { request_id: 'overlap-distinct-1' });
+        const t2 = base(c2, { request_id: 'overlap-distinct-2' });
+        const [d1, d2] = await Promise.all([call(w, 'submit_result', s2), call(w, 'submit_result', t2)]);
+        const dErrs = [d1, d2].filter((r) => r.isError);
+        const dOks = [d1, d2].filter((r) => !r.isError);
+        assert.strictEqual(dOks.length, 1, 'exactly one distinct request settles');
+        assert.strictEqual(dErrs.length, 1);
+        assert.strictEqual(dErrs[0].structuredContent.error, 'already_submitted');
+        assert.strictEqual(dErrs[0].structuredContent.task_id, c2.task_id);
+        assert.strictEqual(dErrs[0].structuredContent.status, 'completed');
+        assert.strictEqual(dErrs[0].structuredContent.outcome, 'completed');
+        assert.strictEqual((await events()).length, 2);
+        // Overlapping same request_id with different terminal receipts: one settles, the other conflicts.
+        const c3 = await claimNew('diff');
+        const x1 = base(c3, { request_id: 'overlap-same-id', body: 'first writing' });
+        const x2 = base(c3, { request_id: 'overlap-same-id', body: 'second writing' });
+        const [o1, o2] = await Promise.all([call(w, 'submit_result', x1), call(w, 'submit_result', x2)]);
+        const winner = [o1, o2].find((r) => !r.isError);
+        const loser = [o1, o2].find((r) => r.isError);
+        assert.ok(winner && loser, JSON.stringify([o1, o2]));
+        assert.strictEqual(loser.structuredContent.error, 'request_conflict');
+        assert.strictEqual((await events()).length, 3, 'one settlement for the differing overlap');
+        read = await request(h.base, 'GET', `/internal/agent-tasks/${c3.task_id}`, { token: enqueueTok });
+        assert.ok(read.body.result_body === x1.body || read.body.result_body === x2.body, 'stored body is the winner receipt');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('task state log keeps queued, built, imported, merged and deployed separate with source and exact commit', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const base = '0'.repeat(40);
+        const enq = await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n: 42 }, request_id: 'state-enq', source: 'codes', head_sha: base },
+        });
+        assert.strictEqual(enq.status, 201, enq.text);
+        const id = enq.body.task_id;
+        const get = async () => await request(h.base, 'GET', `/internal/agent-tasks/${id}`, { token: enqueueTok });
+        const postState = async (target, body) => await request(h.base, 'POST', `/internal/agent-tasks/${target}/states`, { token: enqueueTok, body });
+        const first = await get();
+        assert.strictEqual(first.status, 200, first.text);
+        assert.strictEqual(first.body.state_log.length, 1);
+        assert.strictEqual(first.body.state_log[0].state, 'queued');
+        assert.strictEqual(first.body.state_log[0].source, 'codes');
+        assert.strictEqual(first.body.state_log[0].head_sha, base);
+        assert.ok(!Number.isNaN(Date.parse(first.body.state_log[0].recorded_at)), 'recorded_at is a timestamp');
+        const built = await postState(id, { state: 'built', source: 'codes/worker', head_sha: 'a'.repeat(40) });
+        assert.strictEqual(built.status, 201, built.text);
+        assert.strictEqual(built.body.state, 'built');
+        assert.strictEqual(built.body.source, 'codes/worker');
+        assert.strictEqual(built.body.head_sha, 'a'.repeat(40));
+        const imported = await postState(id, { state: 'imported', source: 'dot-importer', head_sha: 'a'.repeat(40) });
+        assert.strictEqual(imported.status, 201, imported.text);
+        assert.notStrictEqual(imported.body.seq, built.body.seq, 'the same commit stays a separate state row');
+        const merged = await postState(id, { state: 'merged', source: 'github', head_sha: 'b'.repeat(40) });
+        assert.strictEqual(merged.status, 201, merged.text);
+        const deployed = await postState(id, { state: 'deployed', source: 'deploy:live', head_sha: 'b'.repeat(40) });
+        assert.strictEqual(deployed.status, 201, deployed.text);
+        assert.notStrictEqual(deployed.body.seq, merged.body.seq, 'merge and deploy stay separate even on the same commit');
+        // A retry of the same receipt stores nothing new and returns the first row; a later build at a
+        // newer commit appends a second built row without touching the first.
+        const replay = await postState(id, { state: 'imported', source: 'dot-importer', head_sha: 'a'.repeat(40) });
+        assert.strictEqual(replay.status, 200, replay.text);
+        assert.strictEqual(replay.body.seq, imported.body.seq);
+        assert.strictEqual(replay.body.recorded_at, imported.body.recorded_at);
+        const rebuilt = await postState(id, { state: 'built', source: 'codes/worker', head_sha: 'c'.repeat(40) });
+        assert.strictEqual(rebuilt.status, 201, rebuilt.text);
+        const log = (await get()).body.state_log;
+        assert.deepStrictEqual(log.map((x) => x.state), ['queued', 'built', 'imported', 'merged', 'deployed', 'built']);
+        assert.deepStrictEqual(log.map((x) => x.head_sha), [base, 'a'.repeat(40), 'a'.repeat(40), 'b'.repeat(40), 'b'.repeat(40), 'c'.repeat(40)]);
+        assert.strictEqual(log[1].seq, built.body.seq);
+        assert.strictEqual(log[1].source, 'codes/worker');
+        // Invalid states, sources, commits and unknown tasks are refused without adding a row.
+        const before = log.length;
+        const badState = await postState(id, { state: 'reviewed', source: 'github', head_sha: 'b'.repeat(40) });
+        assert.strictEqual(badState.status, 400, badState.text);
+        assert.strictEqual(badState.body.code, 'agents.invalid_state');
+        const badSource = await postState(id, { state: 'built', source: 'bad source', head_sha: 'd'.repeat(40) });
+        assert.strictEqual(badSource.status, 400, badSource.text);
+        assert.strictEqual(badSource.body.code, 'agents.invalid_source');
+        for (const head_sha of ['abc123', 'g'.repeat(40), undefined]) {
+            const badSha = await postState(id, { state: 'built', source: 'github', head_sha });
+            assert.strictEqual(badSha.status, 400, badSha.text);
+            assert.strictEqual(badSha.body.code, 'agents.invalid_head_sha');
+        }
+        const missing = await postState('task_missing', { state: 'built', source: 'github', head_sha: 'd'.repeat(40) });
+        assert.strictEqual(missing.status, 404, missing.text);
+        assert.strictEqual(missing.body.code, 'agents.not_found');
+        const workerDenied = await request(h.base, 'POST', `/internal/agent-tasks/${id}/states`, {
+            token: worker, body: { state: 'built', source: 'github', head_sha: 'd'.repeat(40) },
+        });
+        assert.strictEqual(workerDenied.status, 403, workerDenied.text);
+        assert.strictEqual((await get()).body.state_log.length, before, 'refused reports leave the append-only log unchanged');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('at most 6 active leases per worker', async () => {
     const w2 = serviceToken('dot2', ['events.agents.work']);
     for (let i = 0; i < 8; i++) await enqueue('bulk', { i }, `bulk-${i}`);
@@ -172,6 +361,86 @@ t("the dot's scoped OAuth token works as its subject; other scopes and issuers d
     assert.strictEqual(normalUser.status, 401, 'a normal session token is not a worker');
     const app = await rpc(appToken({ cap: ['events.agents.work'] }), 'tools/call', { name: 'claim_tasks', arguments: {} });
     assert.strictEqual(app.status, 401, 'a developer-app token is never a worker');
+});
+
+t('one owner per scope_key: contended, same-batch, freed by submit and by an expired lease (worker restart)', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const bad = await request(h.base, 'POST', '/internal/agent-tasks', { token: enqueueTok, body: { kind: 'fix', payload: {}, scope_key: 'bad key!' } });
+        assert.strictEqual(bad.status, 400, bad.text);
+        const enq = async (n, key) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n }, scope_key: key, request_id: `scope-${n}` },
+        })).body;
+        const t1 = await enq(1, 'OpenVibe.Codes:feat/x');
+        const t2 = await enq(2, 'OpenVibe.Codes:feat/x');
+        const t3 = await enq(3, 'OpenVibe.Codes:feat/y');
+        assert.strictEqual(t1.scope_key, 'openvibe.codes:feat/x');
+        const a = serviceToken('scope-a', ['events.agents.work']);
+        const b = serviceToken('scope-b', ['events.agents.work']);
+        // Same batch: the second task on feat/x is not handed out with the first, and it does not take
+        // the slot of the eligible feat/y task behind it (limit 2 hands out feat/x and feat/y).
+        const first = (await call(a, 'claim_tasks', { limit: 2 })).structuredContent.tasks;
+        assert.deepStrictEqual(first.map((x) => x.task_id), [t1.task_id, t3.task_id], 'one feat/x task, and feat/y fills the second slot');
+        assert.strictEqual(first[0].scope_key, 'openvibe.codes:feat/x', 'the repo is folded to its canonical case');
+        // Contended: another worker gets nothing while both keys are held, not even by another spelling.
+        const t4 = await enq(4, 'openvibe.CODES:feat/x');
+        assert.strictEqual(t4.scope_key, 'openvibe.codes:feat/x');
+        const second = (await call(b, 'claim_tasks', {})).structuredContent.tasks;
+        assert.deepStrictEqual(second.map((x) => x.task_id), [], 'feat/x stays with its one owner, whatever the repo case');
+        // Submitting frees the key: the next feat/x task can be claimed.
+        await call(a, 'submit_result', {
+            claim_token: first[0].claim_token, revision: 1, outcome: 'completed', body: 'ok',
+            evidence: { model: 'm', effort: 'high', run_ref: 'r1' },
+        });
+        const third = (await call(b, 'claim_tasks', {})).structuredContent.tasks;
+        assert.deepStrictEqual(third.map((x) => x.task_id), [t2.task_id]);
+        // Worker restart: b goes silent, its lease expires, a (restarted) takes feat/x over with a new token.
+        h.clock.advance(601_000);
+        const fourth = (await call(a, 'claim_tasks', {})).structuredContent.tasks;
+        assert.ok(fourth.some((x) => x.task_id === t2.task_id), 'the expired feat/x claim moved to the new owner');
+        assert.strictEqual(toolErr(await call(b, 'get_task', { claim_token: third[0].claim_token })), 'claim_not_found');
+        // The index refuses a second claimed row for one key even if a claim raced past the check.
+        await assert.rejects(h.store.db.prepare(`UPDATE agent_tasks SET status = 'claimed', claimed_by = 'svc:race',
+            lease_expires_at = ? WHERE id = ?`).run(h.clock.now() + 600000, t1.task_id), /one_owner_per_scope|unique/i);
+        const read = await request(h.base, 'GET', `/internal/agent-tasks/${t2.task_id}`, { token: enqueueTok });
+        assert.strictEqual(read.body.scope_key, 'openvibe.codes:feat/x');
+        assert.strictEqual(read.body.status, 'claimed');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('scope_key has one grammar, <repo>:<branch>: other types and shapes are refused, never coerced into a key', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const post = async (scope_key) => await request(h.base, 'POST', '/internal/agent-tasks', { token: enqueueTok, body: { kind: 'fix', payload: {}, scope_key } });
+        const refused = [
+            123, true, ['OpenVibe.Codes:feat/x'], { repo: 'OpenVibe.Codes', branch: 'feat/x' },
+            '', 'feat-x', 'OpenVibe.Codes:', ':feat/x', 'OpenVibe.Codes:feat:x', 'OpenVibe.Codes:feat/../x',
+            'OpenVibe.Codes:feat//x', 'OpenVibe.Codes:feat/x/', 'OpenVibe.Codes:-x', 'OpenVibe.Codes:.x',
+            'OpenVibe.Codes:feat/x.lock', 'OpenVibe.Codes:feat x', 'Open/Vibe:feat/x', 'OpenVibe.git:main',
+            `OpenVibe.Codes:${'b'.repeat(190)}`,
+        ];
+        for (const key of refused) {
+            const r = await post(key);
+            assert.strictEqual(r.status, 400, `${JSON.stringify(key)}: ${r.text}`);
+            assert.strictEqual(r.body.code, 'agents.invalid_scope_key', JSON.stringify(key));
+        }
+        for (const [key, canonical] of [['OpenVibe.Codes:main', 'openvibe.codes:main'], ['OpenVibe.Events:claude/plan-28_x+1@2', 'openvibe.events:claude/plan-28_x+1@2']]) {
+            const r = await post(key);
+            assert.strictEqual(r.status, 201, r.text);
+            assert.strictEqual(r.body.scope_key, canonical);
+        }
+        const none = await post(null);
+        assert.strictEqual(none.status, 201, none.text);
+        assert.strictEqual(none.body.scope_key, null, 'no key is still allowed');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
 });
 
 t('resource metadata names Network as the authorization server', async () => {

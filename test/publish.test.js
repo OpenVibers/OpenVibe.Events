@@ -30,6 +30,21 @@ t('the network agent namespace: any first-party service may publish agent.step.*
 
 
 
+t('media-hub authorization accepts its declared ai.activity type and refuses another ai.* type', async () => {
+    const mediaHub = serviceToken('media-hub', ['events.event.publish']);
+    const ok = await request(h.base, 'POST', '/api/v1/events', {
+        token: mediaHub,
+        body: envelope('media-hub', { event_type: 'ai.activity', subject: { type: 'user', id: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS' } }),
+    });
+    assert.strictEqual(ok.status, 201, ok.text);
+    const denied = await request(h.base, 'POST', '/api/v1/events', {
+        token: mediaHub,
+        body: envelope('media-hub', { event_type: 'ai.other' }),
+    });
+    assert.strictEqual(denied.status, 403, denied.text);
+    assert.strictEqual(denied.body.code, 'events.type_not_allowed');
+});
+
 t('no token -> 401, wrong audience -> 401, missing capability -> 403', async () => {
     let r = await request(h.base, 'POST', '/api/v1/events', { body: envelope() });
     assert.strictEqual(r.status, 401);

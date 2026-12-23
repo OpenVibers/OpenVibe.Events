@@ -181,7 +181,7 @@ t('the server-rendered event list: title, real <time datetime>, place, descripti
     assert.match(card, /3 this week/, 'the count');
     // What every event is, said once above the list (2026-11-02: the same sentence on 24 cards made the page 9 screens).
     assert.ok(!card.includes('Every subscriber receives it') && !card.includes('Category:'), 'no boilerplate on the card');
-    assert.match(page, /signed webhooks; any reader can also pull them with a cursor/, 'said once in the lede');
+    assert.match(page, /signed webhooks; a service or app with the read grant can also pull them with a cursor/, 'said once in the lede, gated by the read grant');
     // A type without its own words reads as its publisher and what happened.
     const odd = renderHome({ siteUrl: SITE, apiUrl: SITE, stats: { ...stats, public: [{ type: 'host.release_note.published', n: 1, last }] } });
     assert.strictEqual(parseHTML(odd).document.querySelector('.hm-event-title').textContent, 'OpenVibe.Host: release note published', 'its publisher and what happened');

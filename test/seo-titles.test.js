@@ -28,6 +28,14 @@ function get(server, path) {
     });
 }
 
+function assertBrowserReplay(copy) {
+    assert.match(copy, /Signed-out browsers need no ticket and only get public events/);
+    assert.match(copy, /public replay window applies to every browser/);
+    assert.match(copy, /matching personal events across retention, up to the replay limit/);
+    assert.match(copy, /new signed-in EventSource with a fresh one-use ticket from OpenVibe\.Network and pass the last event ID in \?last_event_id=/);
+    assert.match(copy, /On a gap, refetch current state from the owning service/);
+}
+
 (async () => {
     let failed = 0;
     const check = async (name, fn) => {
@@ -68,7 +76,56 @@ function get(server, path) {
             assert.ok(full.body.includes(DESCRIPTION), 'llms-full carries the complete description');
             assert.ok(llms.body.includes('realtime stream.'), 'llms summary keeps the full final word');
             assert.ok(!full.body.includes('OpenVibe.Events home\n'), 'no bare home label remains in llms-full');
+            for (const artifact of [llms, full]) {
+                assertBrowserReplay(artifact.body);
+                assert.match(artifact.body, /Last-Event-ID/);
+                assert.match(artifact.body, /with the read grant can also pull/);
+                assert.match(artifact.body, /a permanent failure is dead at once/);
+                assert.match(artifact.body, /an at-most-once event type is never retried/);
+            }
         } finally { server.close(); }
+    });
+
+    await check('the summary separates the three delivery modes and their gates', () => {
+        assert.ok(DESCRIPTION.includes('signed webhooks for subscribers'), 'webhooks are named for subscribers');
+        assert.ok(DESCRIPTION.includes('grant-gated cursor pulls'), 'pull is grant-gated, not anyone-can-pull');
+        assert.ok(!DESCRIPTION.includes('anyone can pull'), 'summary does not promise open pull');
+        assert.ok(DESCRIPTION.includes('replay on the realtime stream'), 'realtime replay is described separately');
+    });
+
+    await check('the FAQ and per-event JSON-LD say signed, retried webhooks and separate pull/replay', () => {
+        const last = Date.parse('2026-10-29T09:41:00Z');
+        const stats = {
+            day: 1, week: 1, types: 1, services: [{ ns: 'live', n: 1 }], subscriptions: 0, consumers: 0,
+            delivered: 0, dead: 0, measuredAt: last,
+            public: [{ type: 'live.stream.started', n: 1, last }],
+        };
+        const html = String(renderHome({ siteUrl: 'https://openvibe.events', apiUrl: 'https://openvibe.events', stats }));
+        assert.ok(html.includes('Services and apps with the read grant can also pull'), 'FAQ gates pull by the read grant');
+        assert.ok(!html.includes('anyone can also pull'), 'FAQ no longer promises open pull');
+        assert.ok(!html.includes('any reader can'), 'no copy claims any reader can pull');
+        assert.ok(html.includes('permanent failure'), 'FAQ names permanent failures');
+        assert.ok(html.includes('never retried'), 'FAQ says permanent/at-most-once failures are never retried');
+        const document = require('linkedom').parseHTML(html).document;
+        assertBrowserReplay(document.querySelector('#faq').textContent);
+        assertBrowserReplay(document.querySelector('#h-features').closest('section').textContent);
+        const graph = JSON.parse(document.querySelector('script[type="application/ld+json"]').textContent)['@graph'];
+        const faq = graph.find(node => node['@type'] === 'FAQPage').mainEntity;
+        assertBrowserReplay(faq.find(item => item.name === 'Can a browser listen?').acceptedAnswer.text);
+        assert.match(document.querySelector('#howto').textContent, /retried under the default policy[^.]*a permanent failure is dead at once/);
+        assert.ok(html.includes('authorized service or app can pull'), 'per-event JSON-LD gates pull by authorization');
+    });
+
+    await check('descriptor and legal copy separate webhook, pull and SSE modes', () => {
+        const fs = require('fs');
+        const path = require('path');
+        const descriptor = require('../server/agent-descriptor')({ siteUrl: 'https://openvibe.events', baseUrl: 'https://openvibe.events' });
+        assert.ok(descriptor.purpose.includes('read grant'), 'descriptor gates pull by the read grant');
+        assert.ok(descriptor.purpose.includes('permanent failures are not retried'), 'descriptor qualifies retries by policy');
+        assert.ok(!descriptor.purpose.includes('every subscriber gets it signed, retried and replayable'), 'descriptor no longer conflates the modes');
+        const appSrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'app.js'), 'utf8');
+        assert.ok(appSrc.includes('with the read grant'), 'legal what gates pull by the read grant');
+        assert.ok(!appSrc.includes('every subscriber gets it, signed, retried and replayable'), 'legal what no longer conflates the modes');
     });
 
     if (failed) { console.log(`\n${failed} failed`); process.exit(1); }

@@ -64,7 +64,7 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
         "id": "events",
         "service": "events",
         "profile": "service",
-        "what": "Publish an event once and every subscriber gets it, signed, retried and replayable: webhooks, a pull API with a cursor, dead letters and realtime streams for the browser.",
+        "what": "Publish an event once: signed webhooks for subscribers, a cursor pull API for services and apps with the read grant, dead letters, and authorized realtime streams for browsers.",
         "makes": [
                 "your topics, subscriptions and webhook endpoints",
                 "the events you publish, kept so subscribers can replay them"
@@ -121,6 +121,19 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
             return depth > config.dlqDegradedAt
                 ? { ok: false, error: `${depth} dead deliveries (threshold ${config.dlqDegradedAt})`, detail: { depth, threshold: config.dlqDegradedAt } }
                 : { ok: true, detail: { depth, threshold: config.dlqDegradedAt } };
+        },
+    });
+    checks.push({
+        name: 'service_subscriptions', required: false, check: async () => {
+            const subscriptions = await store.failingServiceSubscriptions();
+            if (!subscriptions.length) return { ok: true, detail: { subscriptions: [] } };
+            const listed = subscriptions.map((s) => `${s.id} (owner ${s.owner}, last status ${s.last_status})`).join('; ');
+            const n = subscriptions.length;
+            return {
+                ok: false,
+                error: `${n} service subscription${n === 1 ? '' : 's'} with only 4xx deliveries for 24h: ${listed}`,
+                detail: { subscriptions },
+            };
         },
     });
     const readiness = createReadiness({

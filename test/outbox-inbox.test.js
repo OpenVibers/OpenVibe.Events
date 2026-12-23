@@ -35,7 +35,7 @@ t('boot Events + a stub Network token endpoint', async () => {
             res.end(JSON.stringify({ access_token: serviceToken(p.get('client_id'), ['events.event.publish']), token_type: 'Bearer', expires_in: 300 }));
         });
     });
-    await new Promise(r => network.listen(0, '127.0.0.1', r));
+    await new Promise((resolve, reject) => { network.once('error', reject); network.listen(0, '127.0.0.1', resolve); });
     network.issued = () => issued;
     tokenClient = serviceAuth.createTokenClient({
         tokenUrl: `http://127.0.0.1:${network.address().port}/oauth/token`, clientId: 'live', clientSecret: 's', audience: 'openvibe.events',
@@ -57,11 +57,30 @@ t('publisher fills event_id, timestamp and trace (from traceparent)', async () =
     await assert.rejects(publisher.publish(envelope('media')), (err) => err.status === 403 && err.code === 'events.source_mismatch' && err.permanent);
 });
 
-// The producer's own database: embedded PostgreSQL, like a service's (openvibe-sdk/db).
+// The producer's own database: embedded PostgreSQL, like a service's (openvibe-sdk/db). One instance is
+// reused across sections (MU-T1): a fresh PGlite costs seconds under load, sections run in order and each
+// resets the two client tables (and its own extra table) before use, so it sees exactly a fresh schema.
+// Sections close the handle freely (the stub below); the real close happens once, right after the
+// producer's last section, so no PGlite instance idles open through the independent consumer fixtures.
+let producerInstance = null;
+let producerRealClose = null;
 async function producerDb(extra = '') {
-    const db = createDb({ pglite: true });
-    await db.query(`${extra}${events.outboxSchema()}${events.inboxSchema()}`);
+    if (!producerInstance) {
+        producerInstance = createDb({ pglite: true });
+        producerRealClose = producerInstance.close.bind(producerInstance);
+        producerInstance.close = async () => {};
+    }
+    const db = producerInstance;
+    await db.query(`DROP TABLE IF EXISTS event_outbox, idempotency_receipts, vods, credits CASCADE; ${extra}${events.outboxSchema()}${events.inboxSchema()}`);
     return db;
+}
+/** Really close the shared producer (idempotent; a later producerDb() would boot a fresh one). */
+async function producerDone() {
+    if (!producerInstance) return;
+    const close = producerRealClose;
+    producerInstance = null;
+    producerRealClose = null;
+    if (close) await close();
 }
 
 t('outbox: enqueue inside a rolled-back transaction publishes nothing; committed publishes exactly once', async () => {
@@ -130,11 +149,15 @@ t('outbox: a poisoned row is isolated and rejected; a down Events is retried lat
 });
 
 t('consumer crash mid-processing + redelivery + replay -> exactly one effect (createPgInbox)', async () => {
+    let inbox = null;
+    let stub = null;
+    let failure = null;
+    try {
     const consumerDb = await producerDb('CREATE TABLE credits (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, event_id text, amount integer);');
-    const inbox = events.createPgInbox(consumerDb);
+    inbox = events.createPgInbox(consumerDb);
     let secret = null;
     let mode = 'crash-after-commit';
-    const stub = await subscriber(async (call) => {
+    stub = await subscriber(async (call) => {
         if (!events.verifyDeliveryV2(call.rawBody, call.headers, secret, { now: h.clock.now() })) return 401;
         const ev = call.body.event;
         if (mode === 'crash-before-commit') {
@@ -153,7 +176,6 @@ t('consumer crash mid-processing + redelivery + replay -> exactly one effect (cr
         if (mode === 'crash-after-commit') { mode = 'ok'; return 'destroy'; }  // effect committed, no response sent
         return 204;
     });
-    try {
         const media = serviceToken('media', ['events.subscription.manage']);
         const sub = (await request(h.base, 'POST', '/api/v1/subscriptions', { token: media, body: { topic_pattern: 'live.tip.*', endpoint: stub.url } })).body;
         secret = sub.secret;
@@ -179,10 +201,10 @@ t('consumer crash mid-processing + redelivery + replay -> exactly one effect (cr
             assert.strictEqual(await effects(env.event_id), 1, `${first}: replay does not repeat the effect`);
         }
         assert.strictEqual(await inbox.seen('media', 'evt_x'), false);
-    } finally {
-        await stub.close();
-        await consumerDb.close();
-    }
+    } catch (err) { failure = err; }
+    try { if (stub) await stub.close(); } catch (err) { failure ??= err; }
+    try { await producerDone(); } catch (err) { failure ??= err; }
+    if (failure) throw failure;
 });
 
 // A consumer's database for the ordered inbox, migrated like a service's: PGlite, or with EVENTS_TEST_STORE=pg the
@@ -282,7 +304,10 @@ t('ordered inbox end to end: replaying a dead older revision after a newer one i
     let secret = null;
     let failNext = true;
     const outcomes = [];
-    const stub = await subscriber(async (call) => {
+    let stub = null;
+    let failure = null;
+    try {
+    stub = await subscriber(async (call) => {
         if (!events.verifyDeliveryV2(call.rawBody, call.headers, secret, { now: h.clock.now() })) return 401;
         if (failNext) { failNext = false; return 503; }
         const ev = call.body.event;
@@ -291,7 +316,6 @@ t('ordered inbox end to end: replaying a dead older revision after a newer one i
         outcomes.push(r.duplicate ? 'duplicate' : r.stale ? 'stale' : 'applied');
         return 204;
     });
-    try {
         const media = serviceToken('media', ['events.subscription.manage']);
         const sub = (await request(h.base, 'POST', '/api/v1/subscriptions', {
             token: media, body: { topic_pattern: 'live.stream.updated', endpoint: stub.url, retry_policy: { max_attempts: 1 } },
@@ -313,12 +337,26 @@ t('ordered inbox end to end: replaying a dead older revision after a newer one i
         assert.strictEqual((await h.store.getDelivery(older.event_id, sub.id)).status, 'delivered', 'the stale event is acknowledged');
         assert.deepStrictEqual(outcomes.sort(), ['applied', 'duplicate', 'stale']);
         assert.strictEqual(Number((await consumerDb.one('SELECT revision FROM titles WHERE stream = $1', ['e2e'])).revision), 2);
-    } finally {
-        await stub.close();
-        await close();
-    }
+    } catch (err) { failure = err; }
+    try { if (stub) await stub.close(); } catch (err) { failure ??= err; }
+    try { await close(); } catch (err) { failure ??= err; }
+    if (failure) throw failure;
 });
 
-t('stop', async () => { await h.stop(); network.close(); });
+t('stop', async () => {
+    // Every cleanup is attempted and awaited, whatever the others do: a missing or failed Events
+    // shutdown (partial boot) must not skip the stub Network or the shared producer, and a shutdown
+    // rejection surfaces only after all three have run.
+    const errors = [];
+    const attempt = async (fn) => { try { await fn(); } catch (err) { errors.push(err); } };
+    await attempt(async () => { if (h) await h.stop(); });
+    await attempt(async () => {
+        if (!network) return;
+        network.closeAllConnections?.();
+        await new Promise((resolve, reject) => network.close((err) => (err ? reject(err) : resolve())));
+    });
+    await attempt(() => producerDone());
+    if (errors.length) throw errors[0];
+});
 
 t.run();
