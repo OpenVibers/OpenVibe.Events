@@ -13,7 +13,13 @@ const { createServiceTokenClient } = require('openvibe-sdk/auth');
 const SITE = 'openvibe.events';
 const INGEST_SCOPE = 'network.analytics.ingest';
 const SKIP_PATH = '/realtime/stream';
-const SKIP_PATHS = new Set([SKIP_PATH, '/metrics', '/api/health', '/api/ready']);
+// Express matches routes case-insensitively with an optional trailing slash by default; normalise the
+// skip set the same way so /Realtime/Stream/ cannot slip through to the collector.
+const skipKey = (path) => {
+    const raw = String(path || '').toLowerCase().replace(/\/+$/, '');
+    return raw || '/';
+};
+const SKIP_PATHS = new Set([SKIP_PATH, '/metrics', '/api/health', '/api/ready'].map(skipKey));
 
 // The analytics route is the complete Express template, not req.route.path alone when a router is
 // mounted below a static prefix. Never echo a resolved baseUrl that may contain identifiers or
@@ -57,7 +63,7 @@ function createAnalyticsCollect({ config, fetchImpl = globalThis.fetch, log = co
     } catch (err) {
         return disabled(log, err.message);
     }
-    const middleware = (req, res, next) => (SKIP_PATHS.has(req.path) ? next() : collector(req, res, next));
+    const middleware = (req, res, next) => (SKIP_PATHS.has(skipKey(req.path)) ? next() : collector(req, res, next));
     return {
         middleware, enabled: true, collector,
         flush: () => collector.flush(), stop: () => collector.stop(), stats: () => collector.stats(),

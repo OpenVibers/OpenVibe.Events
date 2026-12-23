@@ -62,13 +62,14 @@ async function serve(collector) {
     assert.ok(!JSON.stringify(ev).includes('127.0.0.1'), 'no raw address in the event');
     assert.deepStrictEqual([live.stats().captured, live.stats().delivered], [1, 1]);
 
-    for (const skipped of ['/realtime/stream', '/metrics', '/api/health', '/api/ready']) {
+    for (const skipped of ['/realtime/stream', '/realtime/stream/', '/Realtime/Stream', '/Realtime/Stream/',
+        '/metrics', '/metrics/', '/METRICS', '/api/health', '/API/Health/', '/api/ready', '/api/READY/']) {
         const res = await fetch(`${a.base}${skipped}`);
         await res.text();
     }
     await pause(50);
     await live.flush();
-    assert.strictEqual(sent.length, 1, 'realtime stream, metrics and health/ready probes produce no events');
+    assert.strictEqual(sent.length, 1, 'realtime stream, metrics and health/ready probes produce no events, regardless of case or trailing slash');
     assert.strictEqual(live.stats().captured, 1, 'skipped paths not captured');
     await live.stop();
     a.server.close();
