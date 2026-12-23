@@ -468,6 +468,68 @@ t('a claim\'s request_id is a string: other types are refused, never coerced int
     }
 });
 
+t('a late claim replay hands back only what that claim leased: a task re-claimed since keeps its newer token', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const enq = async (n) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n } },
+        })).body;
+        const w = serviceToken('late-replay', ['events.agents.work']);
+        for (const [label, first, later] of [
+            ['request_id', { limit: 1, request_id: 'pull-1' }, { limit: 1, request_id: 'pull-2' }],
+            ['batch_id', { limit: 1, batch_id: 'batch-1' }, { limit: 1, batch_id: 'batch-2' }],
+        ]) {
+            const a = await enq(label);
+            const one = (await call(w, 'claim_tasks', first)).structuredContent.tasks;
+            assert.deepStrictEqual(one.map((x) => x.task_id), [a.task_id], label);
+            h.clock.advance(601_000);   // the lease runs out; the same worker claims the task again in a new pull
+            const two = (await call(w, 'claim_tasks', later)).structuredContent.tasks;
+            assert.deepStrictEqual(two.map((x) => x.task_id), [a.task_id], label);
+            // The first pull's answer arrives late, or is retried late: that claim's lease is gone.
+            const late = (await call(w, 'claim_tasks', first)).structuredContent.tasks;
+            assert.deepStrictEqual(late, [], `${label}: the late replay hands back nothing it no longer holds`);
+            const got = await call(w, 'get_task', { claim_token: two[0].claim_token });
+            assert.notStrictEqual(got.isError, true, `${label}: the newer claim's token still works: ${JSON.stringify(got.structuredContent)}`);
+            // The newer pull still replays its own claim.
+            const again = (await call(w, 'claim_tasks', later)).structuredContent.tasks;
+            assert.deepStrictEqual(again.map((x) => x.task_id), [a.task_id], `${label}: the newer claim replays`);
+            const done = await call(w, 'submit_result', {
+                claim_token: again[0].claim_token, revision: 1, outcome: 'completed', body: 'ok',
+                evidence: { model: 'm', effort: 'e', run_ref: label },
+            });
+            assert.notStrictEqual(done.isError, true, JSON.stringify(done.structuredContent));
+        }
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('a claim\'s batch_id is a string: other types are refused, never coerced into one replay key', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const enq = async (n) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n } },
+        })).body;
+        const a = await enq(1);
+        const w = serviceToken('batch-types', ['events.agents.work']);
+        const first = (await call(w, 'claim_tasks', { limit: 1, batch_id: 'batch-1' })).structuredContent.tasks;
+        assert.deepStrictEqual(first.map((x) => x.task_id), [a.task_id]);
+        await enq(2);
+        // {} and {"n":2} both coerced to '[object Object]', so a new pull replayed the last one and killed its token.
+        for (const bad of [{}, { n: 2 }, ['batch-1'], 7, true]) {
+            assert.strictEqual(toolErr(await call(w, 'claim_tasks', { limit: 1, batch_id: bad })), 'invalid_params', JSON.stringify(bad));
+        }
+        assert.strictEqual((await call(w, 'get_task', { claim_token: first[0].claim_token })).structuredContent.task_id, a.task_id,
+            'a refused claim rotated nothing');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('scope_key has one grammar, <repo>:<branch>: other types and shapes are refused, never coerced into a key', async () => {
     const saved = h;
     h = await boot();
