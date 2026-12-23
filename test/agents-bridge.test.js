@@ -303,6 +303,49 @@ t('task state log keeps queued, built, imported, merged and deployed separate wi
     }
 });
 
+t('an enqueue retry that loses the race to its first try answers that task with 200, not a 500', async () => {
+    // On PostgreSQL two tries with one request_id both miss the replay lookup, and the later insert waits on the
+    // unique request_id index until the first commits. This wraps the lookup so the first try commits right after
+    // the retry's lookup missed: the exact interleaving, on PGlite and PostgreSQL alike.
+    const testdb = await require('./db').testDb();
+    const db = testdb.db;
+    const prepare = db.prepare.bind(db);
+    let firstTry = null;
+    db.prepare = (text) => {
+        const stmt = prepare(text);
+        if (!/FROM agent_tasks WHERE enqueue_request_id = \?/.test(text)) return stmt;
+        const wrapped = Object.create(stmt);
+        wrapped.get = async (requestId) => {
+            const row = await stmt.get(requestId);
+            if (!row && requestId === 'race-enq' && !firstTry) {
+                firstTry = 'task_first_try';
+                await prepare(`INSERT INTO agent_tasks (id, kind, payload, status, revision, enqueue_request_id, created_at, updated_at)
+                    VALUES (?, 'fix', 'null', 'queued', 1, ?, 1, 1)`).run(firstTry, requestId);
+                await prepare(`INSERT INTO agent_task_states (task_id, state, source, head_sha, recorded_at)
+                    VALUES (?, 'queued', 'enqueue', NULL, 1)`).run(firstTry);
+            }
+            return row;
+        };
+        return wrapped;
+    };
+    const saved = h;
+    h = await boot({ db });
+    try {
+        const retry = await request(h.base, 'POST', '/internal/agent-tasks', { token: enqueueTok, body: { kind: 'fix', payload: null, request_id: 'race-enq' } });
+        assert.strictEqual(retry.status, 200, retry.text);
+        assert.strictEqual(retry.body.task_id, firstTry, 'the retry answers the task its first try made');
+        assert.strictEqual(retry.body.status, 'queued');
+        const tasks = await prepare(`SELECT id FROM agent_tasks WHERE enqueue_request_id = ?`).all('race-enq');
+        assert.deepStrictEqual(tasks.map((x) => x.id), [firstTry], 'one task for one request_id');
+        const read = await request(h.base, 'GET', `/internal/agent-tasks/${firstTry}`, { token: enqueueTok });
+        assert.deepStrictEqual(read.body.state_log.map((x) => x.state), ['queued'], 'the losing try left no extra queued row');
+    } finally {
+        await h.stop();
+        await testdb.close();
+        h = saved;
+    }
+});
+
 t('at most 6 active leases per worker', async () => {
     const w2 = serviceToken('dot2', ['events.agents.work']);
     for (let i = 0; i < 8; i++) await enqueue('bulk', { i }, `bulk-${i}`);

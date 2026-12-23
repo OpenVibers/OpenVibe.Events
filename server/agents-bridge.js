@@ -559,16 +559,26 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             if (source === null) return http.sendProblem(res, 400, 'agents.invalid_source', { detail: 'source must be 1..100 characters naming the real source: letters, digits and . _ : @ / -' });
             const headSha = body.head_sha == null ? null : parseHeadSha(body.head_sha);
             if (body.head_sha != null && headSha === null) return http.sendProblem(res, 400, 'agents.invalid_head_sha', { detail: 'head_sha must be the exact 40- or 64-character hexadecimal commit SHA' });
+            const replay = (existing) => res.status(200).json({ task_id: existing.id, kind: existing.kind, scope_key: existing.scope_key || null, revision: Number(existing.revision), status: existing.status });
             if (requestId) {
                 const existing = await q.enqueueReplay.get(requestId);
-                if (existing) return res.status(200).json({ task_id: existing.id, kind: existing.kind, scope_key: existing.scope_key || null, revision: Number(existing.revision), status: existing.status });
+                if (existing) return replay(existing);
             }
             const id = ids.newId('task');
             const enqueuedAt = now();
-            await db.tx(async () => {
-                await q.enqueueAdd.run(id, kind, payloadText, requestId, scopeKey, enqueuedAt, enqueuedAt);
-                await q.stateAdd.get(id, 'queued', source, headSha, enqueuedAt);
-            });
+            try {
+                await db.tx(async () => {
+                    await q.enqueueAdd.run(id, kind, payloadText, requestId, scopeKey, enqueuedAt, enqueuedAt);
+                    await q.stateAdd.get(id, 'queued', source, headSha, enqueuedAt);
+                });
+            } catch (err) {
+                // A retry racing its first try: both missed the lookup, the first committed, and the unique
+                // request_id index refused this insert. Answer the first try's task, as a later retry would.
+                if (!requestId || !err || err.code !== '23505') throw err;
+                const existing = await q.enqueueReplay.get(requestId);
+                if (!existing) throw err;
+                return replay(existing);
+            }
             log.log(`[agents] task ${id} queued (kind ${kind}); no doorbell subscriber — the dot pulls on schedule`);
             return res.status(201).json({ task_id: id, kind, scope_key: scopeKey, revision: 1, status: 'queued' });
         } catch (err) {
