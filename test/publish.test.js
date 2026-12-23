@@ -30,6 +30,35 @@ t('the network agent namespace: any first-party service may publish agent.step.*
 
 
 
+t('media-hub authorization accepts its declared ai.activity type and refuses another ai.* type', async () => {
+    const mediaHub = serviceToken('media-hub', ['events.event.publish']);
+    const activity = { kind: 'ai_run', site: 'media', at: '2026-12-20T10:00:00.000Z', counts: { actions: 1 }, actor: null };
+    const ok = await request(h.base, 'POST', '/api/v1/events', {
+        token: mediaHub,
+        body: envelope('media-hub', { event_type: 'ai.activity', visibility: 'internal', subject: { type: 'service', id: 'media-hub' }, payload: activity }),
+    });
+    assert.strictEqual(ok.status, 201, ok.text);
+    // The grant does not relax the ai.activity rules: a person subject or another site is still refused.
+    const person = await request(h.base, 'POST', '/api/v1/events', {
+        token: mediaHub,
+        body: envelope('media-hub', { event_type: 'ai.activity', visibility: 'internal', subject: { type: 'user', id: 'usr_01JAB2C3D4E5F6G7H8J9K0MNPS' }, payload: activity }),
+    });
+    assert.strictEqual(person.status, 403, person.text);
+    assert.strictEqual(person.body.code, 'events.activity_metadata');
+    const site = await request(h.base, 'POST', '/api/v1/events', {
+        token: mediaHub,
+        body: envelope('media-hub', { event_type: 'ai.activity', visibility: 'internal', subject: { type: 'service', id: 'media-hub' }, payload: { ...activity, site: 'ai' } }),
+    });
+    assert.strictEqual(site.status, 403, site.text);
+    assert.strictEqual(site.body.code, 'events.activity_site');
+    const denied = await request(h.base, 'POST', '/api/v1/events', {
+        token: mediaHub,
+        body: envelope('media-hub', { event_type: 'ai.other' }),
+    });
+    assert.strictEqual(denied.status, 403, denied.text);
+    assert.strictEqual(denied.body.code, 'events.type_not_allowed');
+});
+
 t('no token -> 401, wrong audience -> 401, missing capability -> 403', async () => {
     let r = await request(h.base, 'POST', '/api/v1/events', { body: envelope() });
     assert.strictEqual(r.status, 401);

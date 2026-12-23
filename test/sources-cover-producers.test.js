@@ -27,6 +27,9 @@ const outside = manifests.flatMap((m) => {
 });
 assert.deepStrictEqual(outside, [], 'every produced event type is covered by its producer\'s prefixes or exact foreign grants');
 assert.ok(exactTable.media.includes('views.milestone') && !table.media.includes('views.milestone') && !table.media.includes('views.'), 'media may publish its declared views.milestone exactly, not the whole views namespace');
+const mediaHub = manifests.find((m) => (m.id || m.service) === 'media-hub');
+assert.ok(mediaHub && mediaHub.eventsProduced.includes('ai.activity'), 'media-hub manifest declares ai.activity');
+assert.ok(exactTable['media-hub'].includes('ai.activity') && !table['media-hub'].includes('ai.activity') && !table['media-hub'].includes('ai.'), 'media-hub may publish its declared ai.activity exactly, not the whole ai namespace');
 for (const src of Object.keys(table)) {
     for (const t of exactTable[src] || []) assert.ok(!table[src].some((p) => t.startsWith(p) && p !== `${namespaceOf(src)}.`), `${src}: declared ${t} is not also a prefix grant`);
 }

@@ -755,6 +755,46 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         }
     }
 
+    /**
+     * Service subscriptions whose deliveries in the last 24 hours were all 4xx and which also have
+     * an older 4xx delivery (so the failure has lasted at least a day). Returns
+     * [{ id, owner, last_status }] for the readiness/status surface; nothing is notified.
+     */
+    async function failingServiceSubscriptions({ windowMs = DAY_MS, limit = 100 } = {}) {
+        const cutoff = clock.now() - windowMs;
+        const rows = await db.prepare(`
+            WITH recent AS (
+                SELECT d.subscription_id,
+                       BOOL_AND(COALESCE(d.last_status, 0) BETWEEN 400 AND 499) AS all_4xx
+                  FROM deliveries d
+                  JOIN subscriptions s ON s.id = d.subscription_id
+                 WHERE s.project_id IS NULL
+                   AND s.consumer NOT LIKE 'app:%'
+                   AND d.created_at >= ?
+                 GROUP BY d.subscription_id
+            )
+            SELECT s.id, s.consumer AS owner, l.last_status
+              FROM recent r
+              JOIN subscriptions s ON s.id = r.subscription_id
+              JOIN LATERAL (
+                  SELECT d.last_status
+                    FROM deliveries d
+                   WHERE d.subscription_id = s.id
+                   ORDER BY d.created_at DESC, d.seq DESC, d.event_id DESC
+                   LIMIT 1
+              ) l ON true
+             WHERE r.all_4xx
+               AND EXISTS (
+                   SELECT 1 FROM deliveries old
+                    WHERE old.subscription_id = s.id
+                      AND old.created_at < ?
+                      AND old.last_status BETWEEN 400 AND 499
+               )
+             ORDER BY s.id
+             LIMIT ?`).all(cutoff, cutoff, limit);
+        return rows.map((row) => ({ id: String(row.id), owner: String(row.owner), last_status: row.last_status == null ? null : Number(row.last_status) }));
+    }
+
     // ── Checkpoints ──────────────────────────────────────────
 
     /**
@@ -867,7 +907,7 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
     return {
         db, insertBatch, redact, getEvent, resolvePolicy, revokedAt, lastSeq, oldestSeq, epoch, bumpEpoch, firstSeqSince, scan,
         createSubscription, getSubscription, listSubscriptions, listProjectSubscriptions, countSubscriptions, countProjectSubscriptions, setSubscriptionEnabled, rotateSubscriptionSecret,
-        claimDeliveries, claimDelivery, recordAttempt, getDelivery, listDeliveries, requeue, deliveryCounts,
+        claimDeliveries, claimDelivery, recordAttempt, getDelivery, listDeliveries, requeue, deliveryCounts, failingServiceSubscriptions,
         getCheckpoint, setCheckpoint, prune, ping, usage, flushUsage,
     };
 }
