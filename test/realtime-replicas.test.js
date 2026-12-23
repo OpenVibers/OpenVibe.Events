@@ -128,6 +128,45 @@ t('a stream resumes on the other replica with no repeat and no gap', async () =>
     assert.deepStrictEqual(idsOf(onA), [missed1.id, missed2.id, after.id]);
 });
 
+// An event committed after the resume read the head but before its replay scan is in the replay; the live fan-out (the
+// store tail on, or a publish on one process with the switch off) must not send it a second time.
+async function resumeRace(inst, other) {
+    const first = await publish(inst);
+    const realOldest = inst.store.oldestSeq;   // read between the head and the replay scan
+    let x;
+    let raced;
+    const done = new Promise((r) => { raced = r; });
+    inst.store.oldestSeq = async () => {
+        inst.store.oldestSeq = realOldest;
+        x = await publish(other);
+        raced();
+        return realOldest();
+    };
+    const c = await stream(inst, { 'Last-Event-ID': cursor.encode(first.seq, await inst.store.epoch()) });
+    await done;
+    await c.waitFor(has(x.id));
+    await inst.realtime.kick();
+    const y = await publish(inst);
+    await c.waitFor(has(y.id));
+    return { c, x, y };
+}
+
+t('an event committed during a resume\'s catch-up is sent once (store tail on, stored on the other replica)', async () => {
+    const { c, x, y } = await resumeRace(slow, a);
+    assert.deepStrictEqual(idsOf(c), [x.id, y.id]);
+});
+
+t('an event committed during a resume\'s catch-up is sent once (switch off, one process)', async () => {
+    const one = await boot();
+    try {
+        const { c, x, y } = await resumeRace(one, one);
+        assert.deepStrictEqual(idsOf(c), [x.id, y.id]);
+        c.close();
+    } finally {
+        await one.stop();
+    }
+});
+
 t('stop', async () => {
     for (const c of open) c.close();
     await a.stop(); await b.stop(); await slow.stop();

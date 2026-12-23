@@ -208,7 +208,9 @@ function createRealtime({ store, auth, config, clock = { now: () => Date.now() }
                     // Replay stopped at its limit: everything after `scanned` is reported as a gap.
                     sendGap(conn, { reason: 'replay_limit', from_seq: scanned + 1, to_seq: latest, latest_seq: latest });
                 }
-                conn.lastSeq = latest;
+                // The replay may have sent rows committed after `latest` was read (on this process or another): the
+                // position never moves back below them, or the live fan-out (pending, the store tail) sends them again.
+                conn.lastSeq = rows.length ? Math.max(latest, rows[rows.length - 1].seq) : latest;
             }
         } catch (err) {
             // The headers are sent: a failed catch-up can only end the stream (the client reconnects with its Last-Event-ID).
