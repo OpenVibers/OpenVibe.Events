@@ -136,7 +136,7 @@ t('health and ready', async () => {
     r = await request(h.base, 'GET', '/api/ready');
     assert.strictEqual(r.status, 200);
     assert.strictEqual(r.body.ready, true);
-    assert.deepStrictEqual(Object.keys(r.body.checks), ['db', 'valkey', 'network_jwks', 'dlq'], 'worker off in this boot: no delivery_worker check');
+    assert.deepStrictEqual(Object.keys(r.body.checks), ['db', 'valkey', 'network_jwks', 'dlq', 'service_subscriptions'], 'worker off in this boot: no delivery_worker check');
     assert.strictEqual(r.body.checks.db.status, 'ok');
     assert.strictEqual(r.body.checks.network_jwks.status, 'ok');
     r = await request(h.base, 'GET', '/nope');
