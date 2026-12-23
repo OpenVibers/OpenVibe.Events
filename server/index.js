@@ -173,7 +173,7 @@ async function start({
         await billing.stop();
         policies.stop();
         await carriers.stop().catch(() => {});
-        realtime.stop();
+        await realtime.stop();
         keys.stop();
         await worker.stop();
         if (server) {

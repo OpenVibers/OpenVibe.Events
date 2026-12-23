@@ -222,8 +222,8 @@ function createRealtime({ store, auth, config, clock = { now: () => Date.now() }
         return undefined;
     }
 
-    /** Called after a publish commits, with the newly stored rows in seq order. */
-    function publish(rows) {
+    /** Sends rows (in seq order) to every connection that matches and may see them; a row at or below a connection's position is skipped. */
+    function fanOut(rows) {
         if (!conns.size) return;
         for (const row of rows) {
             for (const conn of conns) {
@@ -236,19 +236,81 @@ function createRealtime({ store, auth, config, clock = { now: () => Date.now() }
         }
     }
 
+    // The store tail (REALTIME_STORE_TAIL_MS > 0, off by default): live events come from the store in seq order, never
+    // from the rows a publish or a carrier hands over. Two replicas on one database then send each connection the same
+    // committed order: a remote signal that arrives after a later local row is neither dropped (a connection's position
+    // only moves forward) nor sent twice, and the poll delivers when a signal is lost. A seq is taken under a row lock
+    // held to the commit (store.js nextSeq), so once a row is visible every lower seq is too and the tail skips nothing.
+    const tailMs = opts.storeTailMs || 0;
+    const TAIL_PAGE = 500;
+    let tailSeq = null;       // the last seq the tail fanned out (or skipped while nobody listened)
+    let tailing = null;       // the read in flight; a kick during it asks for one more pass
+    let tailAgain = false;
+    let tailTimer = null;
+    let stopped = false;
+
+    async function tailPass() {
+        if (tailSeq == null) {
+            // The starting position. Read at boot before anyone connects; when that read failed and streams opened
+            // since, start no later than the lowest of their positions, once none is still catching up.
+            const head = await store.lastSeq();
+            const open = [...conns];
+            if (open.some((c) => c.pending || c.lastSeq == null)) return false;
+            tailSeq = Math.min(head, ...open.map((c) => c.lastSeq));
+            return open.length > 0;
+        }
+        if (!conns.size) {
+            const head = await store.lastSeq();
+            // A connection that joined during the read reads its own position after joining: keep scanning for it.
+            if (!conns.size) { tailSeq = Math.max(tailSeq, head); return false; }
+        }
+        const { rows, cursor: scanned } = await store.scan(tailSeq, { limit: TAIL_PAGE, scanMax: TAIL_PAGE });
+        if (stopped) return false;
+        fanOut(rows);
+        tailSeq = Math.max(tailSeq, scanned);
+        return rows.length >= TAIL_PAGE;
+    }
+
+    function kick() {
+        if (stopped) return Promise.resolve();
+        if (tailing) { tailAgain = true; return tailing; }
+        tailing = (async () => {
+            do {
+                tailAgain = false;
+                // A failed read moves nothing: the next kick or poll reads the same rows again.
+                try { if (await tailPass()) tailAgain = true; } catch (err) { log.warn(`[realtime] store tail: ${err.message}`); break; }
+            } while (tailAgain && !stopped);
+        })().finally(() => { tailing = null; });
+        return tailing;
+    }
+
+    /** Called after a publish commits (or a carrier brings another process's rows), with the rows in seq order. */
+    function publish(rows) {
+        if (tailMs > 0) { kick(); return; }
+        fanOut(rows);
+    }
+
     function start() {
         heartbeat = setInterval(() => {
             for (const conn of conns) write(conn, ': hb\n\n');
         }, opts.heartbeatMs);
         heartbeat.unref?.();
+        if (tailMs > 0) {
+            kick();   // the starting position, read before the server listens
+            tailTimer = setInterval(kick, tailMs);
+            tailTimer.unref?.();
+        }
     }
 
-    function stop() {
+    async function stop() {
+        stopped = true;
         clearInterval(heartbeat);
+        clearInterval(tailTimer);
         for (const conn of [...conns]) close(conn);
+        if (tailing) await tailing;
     }
 
-    return { cors, handler, publish, start, stop, count: () => conns.size, visibleTo, originAllowed };
+    return { cors, handler, publish, kick, start, stop, count: () => conns.size, visibleTo, originAllowed };
 }
 
 module.exports = { createRealtime };
