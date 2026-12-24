@@ -123,6 +123,19 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
                 : { ok: true, detail: { depth, threshold: config.dlqDegradedAt } };
         },
     });
+    checks.push({
+        name: 'service_subscriptions', required: false, check: async () => {
+            const subscriptions = await store.failingServiceSubscriptions();
+            if (!subscriptions.length) return { ok: true, detail: { subscriptions: [] } };
+            const listed = subscriptions.map((s) => `${s.id} (owner ${s.owner}, last status ${s.last_status})`).join('; ');
+            const n = subscriptions.length;
+            return {
+                ok: false,
+                error: `${n} service subscription${n === 1 ? '' : 's'} with only 4xx deliveries for 24h: ${listed}`,
+                detail: { subscriptions },
+            };
+        },
+    });
     const readiness = createReadiness({
         service: 'events', release: release.release, checks,
         details: async (body) => {

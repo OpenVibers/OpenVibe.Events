@@ -24,7 +24,7 @@ t('/api/ready: every check reports status, latency and checked_at; worker is req
     assert.strictEqual(r.status, 200, r.text);
     assert.strictEqual(r.body.status, 'ready');
     assert.strictEqual(r.body.service, 'events');
-    assert.deepStrictEqual(Object.keys(r.body.checks), ['db', 'valkey', 'network_jwks', 'delivery_worker', 'dlq']);
+    assert.deepStrictEqual(Object.keys(r.body.checks), ['db', 'valkey', 'network_jwks', 'delivery_worker', 'dlq', 'service_subscriptions']);
     for (const [name, c] of Object.entries(r.body.checks)) {
         assert.strictEqual(c.status, name === 'valkey' && !h.config.valkey.url ? 'skipped' : 'ok', name);   // Valkey under test:pg only
         assert.strictEqual(typeof c.latency_ms, 'number');
