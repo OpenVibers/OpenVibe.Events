@@ -8,6 +8,8 @@
  *
  *   claim_tasks { batch_id?, limit?, request_id? }   at most 6 active leases per worker; answers
  *                                                    ids and kinds only, never a payload (a notice).
+ *                                                    A repeated request_id (no batch_id) replays like
+ *                                                    a batch: same tasks, rotated tokens, none added.
  *   get_task { claim_token }                         the payload, only to the live claim's worker.
  *   report_progress { claim_token, request_id? }     renews the lease.
  *   submit_result { claim_token, revision, outcome, body, evidence, request_id? }
@@ -16,7 +18,7 @@
  *
  * Rules: a lease that expires requeues its task at the next claim; a claim belongs to one worker
  * (another worker presenting the token is refused); claims are idempotent by batch_id (a replay
- * rotates the batch's tokens and returns the same tasks still leased — the old tokens die);
+ * rotates the batch's tokens and returns the same tasks still leased by that claim — the old tokens die);
  * submit/progress are idempotent by request_id (per worker, the stored answer replays and nothing
  * is published twice); enqueues are idempotent on their request_id. A submit retry must carry the
  * identical terminal receipt (task, revision, outcome, body and evidence), or a reused request_id
@@ -58,6 +60,7 @@ const TASK_STATES = ['queued', 'built', 'imported', 'merged', 'deployed'];
 const SOURCE_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,99}$/;
 const HEAD_SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
 const PROTOCOL_VERSION = '2024-11-05';
+const BATCH_LOCK_CLASS = 4554; // the advisory lock class for claim batches (two-key form: apart from bigint locks)
 
 class ToolError extends Error {
     constructor(code, message, details = null) {
@@ -99,7 +102,7 @@ function parseScopeKey(value) {
 const TOOLS = [
     {
         name: 'claim_tasks',
-        description: 'Claim up to 6 queued tasks (at most 6 active leases per worker). A task whose scope_key another live claim holds is skipped (one owner per piece of work). Returns task ids, kinds, scope keys, revisions, claim tokens and lease deadlines only — never payloads; call get_task for a body. Replaying a batch_id returns the same still-leased tasks with rotated tokens.',
+        description: 'Claim up to 6 queued tasks (at most 6 active leases per worker). A task whose scope_key another live claim holds is skipped (one owner per piece of work). Returns task ids, kinds, scope keys, revisions, claim tokens and lease deadlines only — never payloads; call get_task for a body. Replaying a batch_id, or a request_id sent without a batch_id, returns the same still-leased tasks with rotated tokens and claims nothing more.',
         inputSchema: {
             type: 'object', additionalProperties: false,
             properties: {
@@ -176,7 +179,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         byId: db.prepare(`SELECT * FROM agent_tasks WHERE id = ?`),
         byIdForUpdate: db.prepare(`SELECT * FROM agent_tasks WHERE id = ? FOR UPDATE`),
         claim: db.prepare(`UPDATE agent_tasks SET status = 'claimed', claimed_by = ?, claim_token_hash = ?,
-            lease_expires_at = ?, updated_at = ? WHERE id = ?`),
+            lease_expires_at = ?, updated_at = ?, claimed_at = ? WHERE id = ?`),
         rotate: db.prepare(`UPDATE agent_tasks SET claim_token_hash = ?, updated_at = ? WHERE id = ?`),
         renew: db.prepare(`UPDATE agent_tasks SET lease_expires_at = ?, updated_at = ? WHERE id = ?`),
         expireOne: db.prepare(`UPDATE agent_tasks SET status = 'queued', claimed_by = NULL, claim_token_hash = NULL,
@@ -185,9 +188,12 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             lease_expires_at = NULL, updated_at = ?, completed_at = ? WHERE id = ?`),
         batchById: db.prepare(`SELECT * FROM agent_batches WHERE batch_id = ?`),
         batchMine: db.prepare(`SELECT * FROM agent_batches WHERE worker = ? AND batch_id = ?`),
+        batchLock: db.prepare(`SELECT pg_advisory_xact_lock(${BATCH_LOCK_CLASS}, hashtext(?)) AS locked`),
         batchAdd: db.prepare(`INSERT INTO agent_batches (worker, batch_id, task_ids, created_at) VALUES (?, ?, ?, ?)`),
         requestGet: db.prepare(`SELECT response FROM agent_requests WHERE worker = ? AND request_id = ?`),
         requestAdd: db.prepare(`INSERT INTO agent_requests (worker, request_id, response, created_at) VALUES (?, ?, ?, ?)`),
+        // One claim per (worker, request_id) at a time, held to the end of the transaction (PgBouncer-safe).
+        requestLock: db.prepare(`SELECT pg_advisory_xact_lock(hashtextextended(?::text, 0))`),
         enqueueReplay: db.prepare(`SELECT * FROM agent_tasks WHERE enqueue_request_id = ?`),
         enqueueAdd: db.prepare(`INSERT INTO agent_tasks (id, kind, payload, status, revision, enqueue_request_id, scope_key, created_at, updated_at)
             VALUES (?, ?, ?, 'queued', 1, ?, ?, ?, ?)`),
@@ -275,15 +281,24 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
     }
 
     async function claimTasks(worker, args) {
-        const batchId = args.batch_id == null ? null : String(args.batch_id);
-        if (batchId !== null && (batchId.length < 1 || batchId.length > 128)) throw new ToolError('invalid_params', 'batch_id must be 1..128 characters');
+        // batch_id keys a replay too, so it is a string as the schema says: coerced, {} and {"n":2} were one batch.
+        const batchId = args.batch_id == null ? null : args.batch_id;
+        if (batchId !== null && (typeof batchId !== 'string' || batchId.length < 1 || batchId.length > 128)) {
+            throw new ToolError('invalid_params', 'batch_id must be a string of 1..128 characters');
+        }
         let limit = MAX_LEASES;
         if (args.limit !== undefined) {
             if (!Number.isInteger(args.limit) || args.limit < 1) throw new ToolError('invalid_params', 'limit must be a positive whole number');
             limit = Math.min(args.limit, MAX_LEASES);
         }
+        // A claim's request_id keys a replay, so it is taken as the schema says, a string: coerced, {} and {"n":2}
+        // were one key ('[object Object]') and a new pull replayed the last one, rotating its tokens.
+        const requestId = args.request_id == null ? null : args.request_id;
+        if (requestId !== null && (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 128)) {
+            throw new ToolError('invalid_params', 'request_id must be a string of 1..128 characters');
+        }
         try {
-            return await claimInTx(worker, batchId, limit);
+            return await claimInTx(worker, batchId, limit, batchId ? null : requestId);
         } catch (err) {
             if (err && err.code === '23505' && /one_owner_per_scope/.test(String(err.constraint || err.message))) {
                 throw new ToolError('scope_contended', 'another worker claimed the same scope_key at the same moment; claim again');
@@ -292,10 +307,48 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         }
     }
 
-    async function claimInTx(worker, batchId, limit) {
+    /**
+     * The given tasks still leased to this worker by the claim being replayed (made at `claimedAt`), each with a new
+     * token (the old ones die). A task whose lease expired and that was claimed again since belongs to that later
+     * claim: replaying the older one must not rotate its token. A row claimed before claimed_at existed has none.
+     */
+    async function leasedAgain(worker, taskIds, claimedAt, t) {
+        const out = [];
+        for (const id of taskIds) {
+            const row = await q.byIdForUpdate.get(id);
+            if (row && row.status === 'claimed' && row.claimed_by === worker
+                && (row.claimed_at == null || Number(row.claimed_at) === Number(claimedAt))) {
+                const token = newClaimToken();
+                await q.rotate.run(hashToken(token), t, id);
+                out.push(descriptor(row, token));
+            }
+        }
+        return out;
+    }
+
+    // A claim's request_id (sent without a batch_id) keys a replay the way a batch_id does: a retry after a lost
+    // answer gets the same leased tasks back instead of a second set, which would sit leased to nobody who
+    // knows of them and hold their scope_key until the lease ran out. Only task ids are stored, never tokens.
+    // A retry that arrives while the first claim is still open (its client timed out) waits for it on a lock of
+    // the pair, then reads what it stored: without the lock it saw no record yet, skipped the first claim's locked
+    // tasks and answered an empty list, or claimed others and was refused as request_conflict at the insert.
+    async function claimInTx(worker, batchId, limit, requestId) {
         return await db.tx(async () => {
+            if (requestId) await q.requestLock.get(`agents.claim\n${worker}\n${requestId}`);
+            // One claim per batch_id at a time: a retry sent while its first try is still claiming waits for it and
+            // then replays that batch, instead of claiming beside it (an empty answer, or a 500 on the batch key).
+            // The key is the batch_id alone, since a batch_id held by another worker is refused as batch_conflict.
+            if (batchId) await q.batchLock.get(batchId);
             const t = now();
             await q.expire.run(t, t);
+            if (requestId) {
+                const stored = await q.requestGet.get(worker, requestId);
+                if (stored) {
+                    const prior = JSON.parse(stored.response);
+                    if (!prior || !Array.isArray(prior.claimed_task_ids)) throw new ToolError('request_conflict', 'this request_id was already used for a different request');
+                    return { tasks: await leasedAgain(worker, prior.claimed_task_ids, prior.claimed_at, t) };
+                }
+            }
             if (batchId) {
                 const any = await q.batchMine.get(worker, batchId);
                 if (!any) {
@@ -303,17 +356,7 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
                     if (other) throw new ToolError('batch_conflict', 'that batch_id belongs to another worker');
                 } else {
                     // Idempotent replay: the same tasks still leased to this worker, tokens rotated.
-                    const ids = JSON.parse(any.task_ids);
-                    const out = [];
-                    for (const id of ids) {
-                        const row = await q.byIdForUpdate.get(id);
-                        if (row && row.status === 'claimed' && row.claimed_by === worker) {
-                            const token = newClaimToken();
-                            await q.rotate.run(hashToken(token), t, id);
-                            out.push(descriptor(row, token));
-                        }
-                    }
-                    return { tasks: out };
+                    return { tasks: await leasedAgain(worker, JSON.parse(any.task_ids), any.created_at, t) };
                 }
             }
             const active = (await q.activeCount.get(worker)).n;
@@ -325,11 +368,12 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             for (const row of rows) {
                 const token = newClaimToken();
                 const lease = t + leaseMs;
-                await q.claim.run(worker, hashToken(token), lease, t, row.id);
+                await q.claim.run(worker, hashToken(token), lease, t, t, row.id);
                 ids.push(row.id);
                 out.push(descriptor({ ...row, lease_expires_at: lease }, token));
             }
             if (batchId && ids.length) await q.batchAdd.run(worker, batchId, JSON.stringify(ids), t);
+            if (requestId && ids.length) await remember(worker, requestId, { claimed_task_ids: ids, claimed_at: t });
             return { tasks: out };
         });
     }
@@ -352,17 +396,28 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
         if (typeof args.claim_token !== 'string' || !args.claim_token) throw new ToolError('invalid_params', 'claim_token is required');
         const requestId = args.request_id == null ? null : String(args.request_id);
         const replay = await replayOf(worker, requestId);
+        if (replay && Array.isArray(replay.claimed_task_ids)) throw new ToolError('request_conflict', 'this request_id was already used for a different request');
         if (replay) return replay;
-        const response = await db.tx(async () => {
-            const row = await claimedRow(worker, args.claim_token);
-            const t = now();
-            const lease = t + leaseMs;
-            await q.renew.run(lease, t, row.id);
-            const out = { task_id: row.id, lease_expires_at: iso(lease) };
-            await remember(worker, requestId, out);
-            return out;
-        });
-        return response;
+        try {
+            return await db.tx(async () => {
+                const row = await claimedRow(worker, args.claim_token);
+                const t = now();
+                const lease = t + leaseMs;
+                await q.renew.run(lease, t, row.id);
+                const out = { task_id: row.id, lease_expires_at: iso(lease) };
+                await remember(worker, requestId, out);
+                return out;
+            });
+        } catch (err) {
+            // A retry racing its first try: both missed the stored answer, the first committed, and the unique
+            // (worker, request_id) key refused this one (its renewal rolled back). Answer as a later retry would.
+            // A claim that took the same request_id meanwhile stays a conflict: its record is not a renewal.
+            if (!requestId || !(err instanceof ToolError) || err.code !== 'request_conflict') throw err;
+            const stored = await replayOf(worker, requestId);
+            if (!stored) throw err;
+            if (Array.isArray(stored.claimed_task_ids)) throw err;
+            return stored;
+        }
     }
 
     /** Publish agents.task.completed@1 internally (the usage rollup's shape). Kept outside the submit transaction:
@@ -559,16 +614,26 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             if (source === null) return http.sendProblem(res, 400, 'agents.invalid_source', { detail: 'source must be 1..100 characters naming the real source: letters, digits and . _ : @ / -' });
             const headSha = body.head_sha == null ? null : parseHeadSha(body.head_sha);
             if (body.head_sha != null && headSha === null) return http.sendProblem(res, 400, 'agents.invalid_head_sha', { detail: 'head_sha must be the exact 40- or 64-character hexadecimal commit SHA' });
+            const replay = (existing) => res.status(200).json({ task_id: existing.id, kind: existing.kind, scope_key: existing.scope_key || null, revision: Number(existing.revision), status: existing.status });
             if (requestId) {
                 const existing = await q.enqueueReplay.get(requestId);
-                if (existing) return res.status(200).json({ task_id: existing.id, kind: existing.kind, scope_key: existing.scope_key || null, revision: Number(existing.revision), status: existing.status });
+                if (existing) return replay(existing);
             }
             const id = ids.newId('task');
             const enqueuedAt = now();
-            await db.tx(async () => {
-                await q.enqueueAdd.run(id, kind, payloadText, requestId, scopeKey, enqueuedAt, enqueuedAt);
-                await q.stateAdd.get(id, 'queued', source, headSha, enqueuedAt);
-            });
+            try {
+                await db.tx(async () => {
+                    await q.enqueueAdd.run(id, kind, payloadText, requestId, scopeKey, enqueuedAt, enqueuedAt);
+                    await q.stateAdd.get(id, 'queued', source, headSha, enqueuedAt);
+                });
+            } catch (err) {
+                // A retry racing its first try: both missed the lookup, the first committed, and the unique
+                // request_id index refused this insert. Answer the first try's task, as a later retry would.
+                if (!requestId || !err || err.code !== '23505') throw err;
+                const existing = await q.enqueueReplay.get(requestId);
+                if (!existing) throw err;
+                return replay(existing);
+            }
             log.log(`[agents] task ${id} queued (kind ${kind}); no doorbell subscriber — the dot pulls on schedule`);
             return res.status(201).json({ task_id: id, kind, scope_key: scopeKey, revision: 1, status: 'queued' });
         } catch (err) {
