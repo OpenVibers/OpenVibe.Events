@@ -414,7 +414,8 @@ function createAgentsBridge({ config, store, auth, clock = { now: () => Date.now
             // A claim that took the same request_id meanwhile stays a conflict: its record is not a renewal.
             if (!requestId || !(err instanceof ToolError) || err.code !== 'request_conflict') throw err;
             const stored = await replayOf(worker, requestId);
-            if (!stored || Array.isArray(stored.claimed_task_ids)) throw err;
+            if (!stored) throw err;
+            if (Array.isArray(stored.claimed_task_ids)) throw err;
             return stored;
         }
     }
