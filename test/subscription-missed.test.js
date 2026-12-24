@@ -207,6 +207,49 @@ t('a failing recovery query changes nothing and answers 500; the same call succe
     await disable(sub);
 });
 
+// The previous release beside this one (or after a rollback) resumes with a bare UPDATE and records no end, so the pause's
+// interval stayed open on a subscription that was on. The next pause here inserted a second interval: at the same
+// position (nothing published since) its primary key collided and every pause answered 500 until something was
+// published; otherwise two intervals overlapped. The stale one now runs up to the pause, which reopens it.
+t('a resume by the previous release leaves no second interval: the next pause succeeds and the gap is counted once', async () => {
+    const search = serviceToken('search', ['events.subscription.manage']);   // a caller of its own: the toggle limit is per caller
+    const own = async (topic) => {
+        const r = await request(h.base, 'POST', '/api/v1/subscriptions', { token: search, body: { topic_pattern: topic, endpoint: stub.url } });
+        assert.strictEqual(r.status, 201, r.text);
+        return r.body;
+    };
+    const toggle = async (sub, action, body) => await request(h.base, 'POST', `/api/v1/subscriptions/${sub.id}/${action}`, { token: search, body });
+    const pause = async (sub) => assert.strictEqual((await toggle(sub, 'disable')).status, 200);
+    const intervals = async (sub) => await h.store.db.prepare('SELECT after_seq, until_seq FROM subscription_gaps WHERE subscription_id = ?').all(sub.id);
+    const oldResume = async (sub) => await h.store.db.prepare('UPDATE subscriptions SET enabled = 1, updated_at = ? WHERE id = ?').run(h.clock.now(), sub.id);
+
+    const quiet = await own('live.prevquiet.*');
+    await pause(quiet);
+    await oldResume(quiet);
+    const r = await toggle(quiet, 'disable');
+    assert.strictEqual(r.status, 200, `a pause with nothing published since: ${r.text}`);
+    assert.strictEqual((await intervals(quiet)).length, 1);
+    const resumed = await toggle(quiet, 'enable', { missed: 'discard' });
+    assert.strictEqual(resumed.status, 200, resumed.text);
+
+    const sub = await own('live.prevbusy.*');
+    await pause(sub);
+    await oldResume(sub);
+    const on = await publish(ev('live.prevbusy.on'));         // fanned out by the subscription that is on again
+    await h.worker.drain();
+    await pause(sub);
+    const off = await publish(ev('live.prevbusy.off'));
+    const rows = await intervals(sub);
+    assert.strictEqual(rows.length, 1, `one interval, never two overlapping: ${JSON.stringify(rows)}`);
+    assert.strictEqual(rows[0].until_seq, null, 'paused now');
+    const kept = await toggle(sub, 'enable');
+    assert.deepStrictEqual(kept.body.missed, { action: 'kept', events: 1, complete: true, expired: 0, pruned: 0 }, 'only the event published while paused');
+    await toggle(sub, 'enable', { missed: 'deliver' });
+    await h.worker.drain();
+    assert.deepStrictEqual(sentTo('live.prevbusy.'), [on.event_id, off.event_id], 'each once');
+    await pause(sub);
+});
+
 // Review point 4: the LIMIT counted rows before the scope filter, so another tenant's events filled the window: a keep
 // reported a capped, scope-blind count, and a deliver's continuation skipped and recounted.
 t('capped scans count the subscription\'s own events: exact keep, exact deliver pages', async () => {

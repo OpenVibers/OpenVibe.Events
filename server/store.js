@@ -540,6 +540,12 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         if (enabled) {
             await db.prepare('UPDATE subscription_gaps SET until_seq = ? WHERE subscription_id = ? AND until_seq IS NULL').run(head, id);
         } else if (Number(was.enabled) === 1) {
+            // An interval still open on a subscription that was on: a resume that recorded no end (the previous release,
+            // which knows nothing of this table, after a rollback). Where it really ended is unknown, so it runs up to
+            // this pause and is reopened by it below: one open interval, never a second one (whose primary key collided
+            // when nothing was published since, and answered every pause 500). What was fanned out meanwhile has a
+            // delivery and is never missed.
+            await db.prepare('UPDATE subscription_gaps SET until_seq = ? WHERE subscription_id = ? AND until_seq IS NULL').run(head, id);
             const reopened = (await db.prepare('UPDATE subscription_gaps SET until_seq = NULL WHERE subscription_id = ? AND until_seq = ?').run(id, head)).changes;
             if (!reopened) await db.prepare('INSERT INTO subscription_gaps (subscription_id, after_seq) VALUES (?, ?)').run(id, head);
         }
