@@ -26,6 +26,9 @@ const pkg = require('../package.json');
 
 function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLookup, clock, log = console, valkey = null, policies = null, planner = null, carriers = null, indexnow = null, accountData = null, accountSend = null, analyticsCollect = null }) {
     const app = express();
+    // Analytics P1: one bounded event per finished request (off without ANALYTICS_INGEST_URL). First, before the SSO
+    // router: a request /auth answers (/auth/navbar-token's 401 or 200, the sign-in redirects) never reaches a later mount.
+    if (analyticsCollect) app.use(analyticsCollect.middleware);
     app.use('/auth', require('./web-sso').webSso({ config, log }));
     app.disable('x-powered-by');
     app.set('trust proxy', 'loopback');
@@ -34,7 +37,6 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
     // connection is a session, not a request, so it is counted by events_realtime_connections instead.
     const instrumented = instrument(app, { service: 'events', release: release.release, registry: metrics && metrics.registry, skip: (req) => req.path === '/realtime/stream' });
     app.use(require('openvibe-sdk/service').telemetryMiddleware);   // request telemetry: a no-op until server/index.js calls telemetry.init()
-    if (analyticsCollect) app.use(analyticsCollect.middleware);   // Analytics P1: one bounded event per finished request (off without ANALYTICS_INGEST_URL)
     app.use(http.middleware());
     // GET /release.json (ADR-016) and POST /release-metrics (open tabs' update reports into /metrics).
     release.mount(app, { registry: instrumented.registry });
