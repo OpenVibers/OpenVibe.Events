@@ -8,7 +8,7 @@
   "port": 4300,
   "domain": "openvibe.events",
   "contracts": "openvibe-contracts v0.501.0",
-  "sdk": "openvibe-sdk v0.247.0",
+  "sdk": "openvibe-sdk v0.248.0",
   "shared": "openvibe-shared v4.523.0",
   "capabilities": [
     "events.event.publish",
