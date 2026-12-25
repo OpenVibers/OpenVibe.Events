@@ -1,6 +1,6 @@
 'use strict';
 /**
- * A paused subscription's gap (migration 0017, store.setEnabled / resumeSubscription, POST …/enable { missed }): the
+ * A paused subscription's gap (migration 0018, store.setEnabled / resumeSubscription, POST …/enable { missed }): the
  * events published while it was paused are kept until the owner delivers or discards them, exactly, in either commit
  * order of a pause, a resume and a publish, and a failure changes nothing. One boot; the retention section runs last
  * (its prune moves every event of this boot to the replay tier).
