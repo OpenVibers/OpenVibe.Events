@@ -46,7 +46,6 @@ async function seedEvents(db, first, last) {
                  WHEN (n-1)/50 = 2 AND (n-1)%50 > 24 THEN 200 ELSE 400 + ((n-1)%50) END,
             ?::bigint - (((n-1)%50) + CASE WHEN (n-1)/50 = 3 THEN 25 ELSE 0 END) * ?::bigint, ?
           FROM generate_series(1,300) AS n`).run(now, HOUR, now);
-        await owner.query('ANALYZE deliveries'); await owner.query('ANALYZE subscriptions');
         const seen = [];
         const traced = new Proxy(db, { get(target, key) {
             if (key === 'prepare') return sql => {
@@ -59,22 +58,39 @@ async function seedEvents(db, first, last) {
         } });
         const store = createStore(traced, { clock: { now: () => now } });
         const exact = await db.prepare(oldCounts).get();
-        const counts = await store.deliveryCounts({ fresh: true });
+        const beforeAnalyze = await store.deliveryCountSnapshot({ fresh: true });
+        assert.equal(beforeAnalyze.deliveredApproximate, false);
+        assert.equal(beforeAnalyze.counts.delivered, Number(exact.delivered));
+        await owner.query('ANALYZE deliveries'); await owner.query('ANALYZE subscriptions');
+        const snapshot = await store.deliveryCountSnapshot({ fresh: true });
+        assert.equal(snapshot.deliveredApproximate, false);
+        const counts = snapshot.counts;
         for (const key of ['pending', 'failed', 'dead']) assert.equal(counts[key], Number(exact[key]), key);
         assert.deepEqual(Object.keys(counts).sort(), ['dead', 'delivered', 'failed', 'pending']);
         assert.ok(counts.delivered >= 0 && Number.isInteger(counts.delivered));
-        assert.equal(counts.delivered, Number(exact.delivered), 'analyze of the small synthetic table provides its current estimate');
+        assert.equal(counts.delivered, Number(exact.delivered), 'analyzed small table remains exact');
         const prior = (await db.prepare(oldFailures).all(cutoff, cutoff, 100)).map(r => ({ id: String(r.id), owner: String(r.owner), last_status: r.last_status == null ? null : Number(r.last_status) }));
         assert.deepEqual(prior, [{ id: 's0', owner: 'fixture0', last_status: 400 }], 'fixture distinguishes old successful/null/eligible histories and sequence from creation time');
         assert.deepEqual(await store.failingServiceSubscriptions(), prior);
 
-        // Add a large, entirely delivered history, so the partial-status index is genuinely selective.
-        await seedEvents(db, 301, 20000);
+        // A small table's analyzed estimate is now stale: exact count still follows the new row.
+        await seedEvents(db, 301, 301);
         await db.prepare(`INSERT INTO deliveries (event_id, subscription_id, seq, priority, status, last_status, created_at, updated_at)
-            SELECT 'fixture_' || n, 's6', n, 1, 'delivered', 200, ?::bigint - n, ? FROM generate_series(301,20000) AS n`).run(now, now);
+            VALUES ('fixture_301', 's6', 301, 1, 'delivered', 200, ?, ?)`).run(now, now);
+        const staleSmall = await store.deliveryCountSnapshot({ fresh: true });
+        assert.equal(staleSmall.deliveredApproximate, false);
+        assert.equal(staleSmall.counts.delivered, Number(exact.delivered) + 1);
+
+        // Add a large, entirely delivered history, so the partial-status index is genuinely selective.
+        await seedEvents(db, 302, 20000);
+        await db.prepare(`INSERT INTO deliveries (event_id, subscription_id, seq, priority, status, last_status, created_at, updated_at)
+            SELECT 'fixture_' || n, 's6', n, 1, 'delivered', 200, ?::bigint - n, ? FROM generate_series(302,20000) AS n`).run(now, now);
         await owner.query('ANALYZE deliveries'); await owner.query('ANALYZE subscriptions');
         seen.length = 0;
-        await store.deliveryCounts({ fresh: true });
+        const large = await store.deliveryCountSnapshot({ fresh: true });
+        assert.equal(large.deliveredApproximate, true, 'large analyzed table is explicitly estimated');
+        const current = await db.prepare(oldCounts).get();
+        for (const key of ['pending', 'failed', 'dead']) assert.equal(large.counts[key], Number(current[key]));
         assert.deepEqual(await store.failingServiceSubscriptions(), prior);
         assert.equal(seen.length, 2, 'explain the actual two executed queries');
         for (const query of seen) {
@@ -88,6 +104,10 @@ async function seedEvents(db, first, last) {
             assert.ok(scans.every(x => x['Node Type'] !== 'Seq Scan'), JSON.stringify(scans));
             console.log('delivery monitoring plan:', scans.map(x => `${x['Node Type']} ${x['Index Name'] || ''}`).join(', '));
         }
-        console.log('delivery monitoring indexes: mixed histories agree, both plans avoid sequential delivery scans');
+        const { createMetrics } = require('../server/metrics');
+        const metrics = await createMetrics({ store }).registry.metricsAsync();
+        assert.match(metrics, /events_deliveries_approximate\{status="delivered"\} 1\n/);
+        assert.ok(metrics.includes(`events_deliveries{status="delivered"} ${large.counts.delivered}\n`));
+        console.log('delivery monitoring indexes: small exact, large labeled estimate, both plans avoid sequential delivery scans');
     } finally { if (owner && owner !== fixture.db) await owner.close(); await fixture.close(); }
 })().catch(err => { console.error(err); process.exit(1); });

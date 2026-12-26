@@ -280,7 +280,7 @@ function activity(stats) {
         [stats.services.filter((r) => r.ns !== 'app').length, 'OpenVibe services published this week'],
         [stats.services.filter((r) => r.ns === 'app').length, 'apps published this week'],
         [stats.types, 'event types this week'], [stats.subscriptions, `active subscriptions${stats.consumers ? ` from ${fmt(stats.consumers)} consumers` : ''}`],
-        [stats.delivered, 'approximate deliveries made in the last 30 days'],
+        [stats.delivered, `${stats.deliveredApproximate ? 'approximate ' : ''}deliveries made in the last 30 days`],
     ].filter(([n]) => n > 0);
     const statRow = tiles.length ? `<section class="sc-sec hm-stats-sec" aria-label="The bus right now"><ul class="hm-stats">${tiles.map(([n, label]) => `<li><b>${esc(fmt(n))}</b><span>${esc(label)}</span></li>`).join('')}</ul>${stats.dead === 0 && stats.delivered ? '<p class="hm-note">No deliveries are waiting in the dead-letter queue.</p>' : ''}</section>` : '';
     const top = stats.services.slice(0, 16);

@@ -898,34 +898,49 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         return keepExisting ? written : rows.length;
     }
 
-    // Count the rare outstanding rows exactly using the partial status index. The much larger
-    // delivered population is an estimate from PostgreSQL's last table statistics minus outstanding;
-    // it is a display/monitoring count, never proof of an individual delivery or an accounting total.
-    // Keep the four numeric fields and the same per-process cache/fresh behavior.
+    // Small or not-yet-analyzed tables can be counted cheaply and must not report a fabricated
+    // zero (or stale small estimate). Below 10,000 rows by the catalog estimate, use the exact
+    // four-status count, in one statement. Above that size, count the rare outstanding rows
+    // through their partial index and estimate delivered from the last table statistics.
+    // Cache the counts and their mode together; the old four-number answer remains unchanged.
     const COUNTS_MS = Math.max(0, Number(countsCacheMs) || 0);
+    const EXACT_DELIVERY_COUNTS_BELOW = 10_000;
     let counted = null;   // { at, value } or { at, pending }
     async function countDeliveries() {
-        const r = await db.prepare(`SELECT count(*) FILTER (WHERE status = 'pending') AS pending,
-                                           count(*) FILTER (WHERE status = 'failed') AS failed,
-                                           count(*) FILTER (WHERE status = 'dead') AS dead,
-                                           GREATEST(0, round(COALESCE((SELECT reltuples FROM pg_class WHERE oid = 'deliveries'::regclass), 0))::bigint - count(*)) AS delivered
-                                      FROM deliveries WHERE status <> 'delivered'`).get();
-        return { pending: Number(r.pending), delivered: Number(r.delivered), failed: Number(r.failed), dead: Number(r.dead) };
+        const stat = await db.prepare("SELECT reltuples AS estimate FROM pg_class WHERE oid = 'deliveries'::regclass").get();
+        const estimate = stat?.estimate == null ? NaN : Number(stat.estimate);
+        const deliveredApproximate = Number.isFinite(estimate) && estimate >= EXACT_DELIVERY_COUNTS_BELOW;
+        const r = deliveredApproximate
+            ? await db.prepare(`SELECT count(*) FILTER (WHERE status = 'pending') AS pending,
+                                       count(*) FILTER (WHERE status = 'failed') AS failed,
+                                       count(*) FILTER (WHERE status = 'dead') AS dead,
+                                       GREATEST(0, ?::bigint - count(*)) AS delivered
+                                  FROM deliveries WHERE status <> 'delivered'`).get(Math.round(estimate))
+            : await db.prepare(`SELECT count(*) FILTER (WHERE status = 'pending') AS pending,
+                                       count(*) FILTER (WHERE status = 'failed') AS failed,
+                                       count(*) FILTER (WHERE status = 'dead') AS dead,
+                                       count(*) FILTER (WHERE status = 'delivered') AS delivered
+                                  FROM deliveries`).get();
+        return { counts: { pending: Number(r.pending), delivered: Number(r.delivered), failed: Number(r.failed), dead: Number(r.dead) }, deliveredApproximate };
     }
-    async function deliveryCounts({ fresh = false } = {}) {
+    const copyCountSnapshot = value => ({ counts: { ...value.counts }, deliveredApproximate: value.deliveredApproximate });
+    async function deliveryCountSnapshot({ fresh = false } = {}) {
         const t = clock.now();
-        if (!fresh && counted && t - counted.at < COUNTS_MS) return counted.pending ? counted.pending : { ...counted.value };
+        if (!fresh && counted && (counted.pending || t - counted.at < COUNTS_MS)) {
+            return copyCountSnapshot(counted.pending ? await counted.pending : counted.value);
+        }
         const pending = countDeliveries();
         counted = { at: t, pending };
         try {
             const value = await pending;
             if (counted && counted.pending === pending) counted = { at: t, value };
-            return { ...value };
+            return copyCountSnapshot(value);
         } catch (err) {
             if (counted && counted.pending === pending) counted = null;
             throw err;
         }
     }
+    async function deliveryCounts(options) { return (await deliveryCountSnapshot(options)).counts; }
 
     /**
      * Service subscriptions whose deliveries in the last 24 hours were all 4xx and which also have
@@ -1083,7 +1098,7 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
     return {
         db, insertBatch, redact, getEvent, resolvePolicy, revokedAt, lastSeq, oldestSeq, epoch, bumpEpoch, firstSeqSince, scan,
         createSubscription, getSubscription, listSubscriptions, listProjectSubscriptions, countSubscriptions, countProjectSubscriptions, setSubscriptionEnabled, rotateSubscriptionSecret,
-        claimDeliveries, claimDelivery, recordAttempt, getDelivery, listDeliveries, requeue, resumeSubscription, deliveryCounts, failingServiceSubscriptions,
+        claimDeliveries, claimDelivery, recordAttempt, getDelivery, listDeliveries, requeue, resumeSubscription, deliveryCounts, deliveryCountSnapshot, failingServiceSubscriptions,
         getCheckpoint, setCheckpoint, prune, ping, usage, flushUsage,
     };
 }
