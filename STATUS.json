@@ -9,7 +9,7 @@
   "domain": "openvibe.events",
   "contracts": "openvibe-contracts v0.506.0",
   "sdk": "openvibe-sdk v0.249.0",
-  "shared": "openvibe-shared v4.529.0",
+  "shared": "openvibe-shared v4.531.0",
   "capabilities": [
     "events.event.publish",
     "events.subscription.manage",
