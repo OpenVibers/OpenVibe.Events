@@ -22,7 +22,6 @@ const { start } = require('../server/index');
 const apps = require('../server/apps');
 const { createGuardedPost, isPublicAddress } = require('../server/egress');
 const { privateKey, publicKey, serviceToken, appToken, userToken, realtimeTicket, manualClock, request, envelope, subscriber } = require('./helpers');
-const crawler = require('./security-crawl');
 
 const S = (name) => `sentinel-not-a-secret-${name}`;
 const ALL = ['events.app.publish', 'events.app.read', 'events.app.subscribe'];
@@ -63,7 +62,6 @@ async function buildWorld({ env = {} } = {}) {
     const testdb = await require('./db').testDb();   // a database of its own (PGlite, or the containers under test:pg)
     const h = await start({ config, db: testdb.db, clock, log, appPost, dnsLookup });
     const base = `http://127.0.0.1:${h.server.address().port}`;
-    const routes = crawler.listRoutes(h.server);
 
     // ── Principals ───────────────────────────────────────────────────
     const FP = ['events.event.publish', 'events.event.read', 'events.subscription.manage'];
@@ -129,7 +127,7 @@ async function buildWorld({ env = {} } = {}) {
         appA: 'marker-app-a-sandbox', appA2: 'marker-app-a-production', appB: 'marker-app-b-sandbox',
     };
     return {
-        h, base, config, clock, routes, logged, secrets, subs, ev, markers, tok, shownOnce, call, fp, appSeen, dnsTable, dnsLookup,
+        h, base, config, clock, logged, secrets, subs, ev, markers, tok, shownOnce, call, fp, appSeen, dnsTable, dnsLookup,
         ids: { PA, PB, A, A2, B, x, y, keyA, keyB }, privateKey, realtimeTicket,
         stop: async () => { await fp.close(); await new Promise((r) => receiver.close(r)); await h.close(); await testdb.close(); },
     };
