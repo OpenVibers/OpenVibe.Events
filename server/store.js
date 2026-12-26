@@ -156,7 +156,10 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         enabledSubs: db.prepare('SELECT id, topic_pattern, project_id, env FROM subscriptions WHERE enabled = 1'),
         projectRecent: db.prepare('SELECT COUNT(*) AS n FROM events WHERE project_id = ? AND env = ? AND received_at > ?'),
         projectBytes: db.prepare('SELECT COALESCE(SUM(size_bytes), 0)::bigint AS b FROM events WHERE project_id = ? AND env = ?'),
+        // A revocation is not a pause (it opens no gap) and closes a paused subscription's gaps: what was published while
+        // the app was paused (and then revoked) must never reach it after a later grant (setEnabled, resumeSubscription).
         disableAppSubs: db.prepare('UPDATE subscriptions SET enabled = 0, updated_at = ? WHERE consumer = ? AND enabled = 1'),
+        dropAppGaps: db.prepare('DELETE FROM subscription_gaps WHERE subscription_id IN (SELECT id FROM subscriptions WHERE consumer = ?)'),
         revoke: db.prepare(`INSERT INTO app_revocations (consumer, scope, revoked_at) VALUES (?, ?, ?)
             ON CONFLICT(consumer, scope) DO UPDATE SET revoked_at = GREATEST(app_revocations.revoked_at, excluded.revoked_at)`),
         revokedAt: db.prepare('SELECT revoked_at FROM app_revocations WHERE consumer = ? AND scope = ?'),
@@ -190,7 +193,10 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         const inserted = [];
         const deliveries = [];        // the newly fanned-out deliveries, for the carrier signal after the commit
         const placementRecords = [];  // (class, key) decisions that changed, written in this transaction
-        const subs = await q.enabledSubs.all();
+        // The enabled subscriptions are read once this transaction holds the sequence row (its first nextSeq below), never
+        // before: a pause or resume takes the same row (setEnabled), so every event of a position at or before the one it
+        // records was fanned out with the subscription as it was before, and every later one with it as it is after.
+        let subs = null;
         let recent = null;
         let bytes = null;
         if (project) {
@@ -240,6 +246,7 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
                 }
             }
             const seq = (await q.nextSeq.get()).value;
+            if (!subs) subs = await q.enabledSubs.all();
             const row = {
                 id: env.event_id,
                 seq,
@@ -396,6 +403,7 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         const at = Date.parse(row.occurred_at);
         await q.revoke.run(consumer, scope, Number.isFinite(at) ? at : now);
         await q.disableAppSubs.run(now, consumer);
+        await q.dropAppGaps.run(consumer);
     }
 
     /** When Network revoked `consumer` (app:app_…) for `scope` ('app' | 'events.app.subscribe'), in ms; or null. */
@@ -514,10 +522,76 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         return await getSubscription(id);
     }
 
-    async function setSubscriptionEnabled(id, enabled) {
+    /**
+     * Pause or resume, inside a transaction that holds the sequence row (`head`, lockHead). A paused subscription gets no
+     * fan-out, so each pause opens an interval of its own in subscription_gaps (after_seq: the last position before it)
+     * and a resume closes it (until_seq: the last position published while it was paused). Only those intervals are the
+     * gap: what was published while it was on between two pauses was fanned out and is never in one. A pause at the very
+     * position a resume closed its interval (nothing was published while it was on) reopens that interval. Every publish
+     * takes the same row before it reads the enabled subscriptions (insertBatch): a publish still in flight finishes
+     * first, and the next one starts after, so both ends are exact in either commit order. A resume never sends or drops
+     * the missed events by itself (resolveGap).
+     */
+    const lockHead = async () => Number((await db.prepare("SELECT value FROM sequences WHERE name = 'events' FOR UPDATE").get()).value);
+    async function setEnabled(id, enabled, head) {
+        const was = await db.prepare('SELECT enabled FROM subscriptions WHERE id = ? FOR UPDATE').get(id);
+        if (!was) return;
         await db.prepare('UPDATE subscriptions SET enabled = ?, updated_at = ? WHERE id = ?').run(enabled ? 1 : 0, clock.now(), id);
-        return await getSubscription(id);
+        if (enabled) {
+            await db.prepare('UPDATE subscription_gaps SET until_seq = ? WHERE subscription_id = ? AND until_seq IS NULL').run(head, id);
+        } else if (Number(was.enabled) === 1) {
+            // An interval still open on a subscription that was on: a resume that recorded no end (the previous release,
+            // which knows nothing of this table, after a rollback). Where it really ended is unknown, so it runs up to
+            // this pause and is reopened by it below: one open interval, never a second one (whose primary key collided
+            // when nothing was published since, and answered every pause 500). What was fanned out meanwhile has a
+            // delivery and is never missed.
+            await db.prepare('UPDATE subscription_gaps SET until_seq = ? WHERE subscription_id = ? AND until_seq IS NULL').run(head, id);
+            const reopened = (await db.prepare('UPDATE subscription_gaps SET until_seq = NULL WHERE subscription_id = ? AND until_seq = ?').run(id, head)).changes;
+            if (!reopened) await db.prepare('INSERT INTO subscription_gaps (subscription_id, after_seq) VALUES (?, ?)').run(id, head);
+        }
     }
+    const setSubscriptionEnabled = async (id, enabled) => await db.tx(async () => {
+        await setEnabled(id, enabled, await lockHead());
+        return await getSubscription(id);
+    });
+
+    /**
+     * The caller may still resume `sub`, decided in the resume's own transaction: after the sequence row (a revocation is
+     * stored by a publish holding it, revocationHook) and with the subscription's row locked, so a revocation is either
+     * seen here or commits after the resume and disables it again. `who`: { kind: 'service'|'app', consumer, projectId,
+     * env, issuedAt (ms, the token's iat) }. Throws a StoreError (the transaction then changes nothing).
+     */
+    async function authorizeResume(sub, who) {
+        const app = who.kind === 'app';
+        if (!sub || sub.consumer !== who.consumer || (app && (sub.project_id !== who.projectId || (sub.env || 'production') !== who.env))) {
+            throw new StoreError(404, 'events.not_found', 'no such subscription');
+        }
+        if (!app) return;
+        const revoked = async (scope) => {
+            const at = await revokedAt(who.consumer, scope);
+            return at != null && Number(who.issuedAt) <= Number(at);
+        };
+        if (await revoked('app')) throw new StoreError(401, 'token.revoked', 'this app was revoked');
+        if (await revoked('events.app.subscribe')) {
+            throw new StoreError(403, 'capability.denied', 'events.app.subscribe was revoked after this token was issued');
+        }
+    }
+
+    /**
+     * POST …/enable: authorize, resume and settle the gap in ONE transaction, so a pause that commits after it opens a gap
+     * of its own, a revocation is never followed by an enable (authorizeResume, when `principal` is given) and a failure
+     * changes nothing (the subscription stays as it was, the gap intact: call again). `missed` is 'keep' (count only),
+     * 'deliver' (queue at most `max`) or 'discard'. Returns { subscription, missed } (missed: resolveGap). It holds the
+     * sequence row to its commit, as a publish does, so a deliver page is kept to about a large batch's fan-out (1000):
+     * publishing waits for it.
+     */
+    const resumeSubscription = async (id, missed = 'keep', { max = 1000, principal = null } = {}) => await db.tx(async () => {
+        const head = await lockHead();
+        if (principal) await authorizeResume(await db.prepare('SELECT * FROM subscriptions WHERE id = ? FOR UPDATE').get(id), principal);
+        await setEnabled(id, true, head);
+        const sub = await db.prepare('SELECT * FROM subscriptions WHERE id = ?').get(id);
+        return { subscription: sub, missed: sub ? await resolveGap(sub, missed, max) : null };
+    });
 
     // ── Deliveries ───────────────────────────────────────────
 
@@ -690,10 +764,11 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
      * Queue (again) the given events for one subscription: reset to pending, attempt 0, due now.
      * Only retained events that match the subscription's topic are queued. Returns the count.
      */
+    const QUEUE_COLS = 'id, seq, priority, event_type, visibility, project_id, env, subject_type, subject_id, actor, payload';
     const requeue = async (sub, { fromSeq, eventIds, max = 10000 }) => await db.tx(async () => {
         const now = clock.now();
         let rows;
-        const cols = 'id, seq, priority, event_type, visibility, project_id, env, subject_type, subject_id, actor, payload';
+        const cols = QUEUE_COLS;
         if (Array.isArray(eventIds)) {
             const get = db.prepare(`SELECT ${cols} FROM events WHERE id = ?`);
             rows = (await Promise.all(eventIds.map(async id => await get.get(id)))).filter(Boolean);
@@ -703,11 +778,109 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         }
         // Replay never widens a subscription's scope (app scope, sandbox separation).
         rows = rows.filter(r => apps.deliverable(sub, r)).slice(0, max);
+        return await queueRows(sub, rows, now, false);
+    });
+
+    /**
+     * apps.deliverable(sub, row) as SQL over an events or events_archive row (both carry event_type, project_id, env and
+     * visibility): the topic as the exact regular expression topics.compile makes, then the tenancy rules. Applied in the
+     * statement, a LIMIT counts the subscription's own events, never rows of another scope.
+     */
+    function scopeSql(sub) {
+        const topic = 'event_type ~ ?';
+        const re = topics.compile(sub.topic_pattern).source;
+        if (sub.project_id) {
+            return { sql: `${topic} AND ((project_id = ? AND COALESCE(env, 'production') = ?)
+                OR (project_id IS NULL AND visibility = 'public' AND COALESCE(env, 'production') = 'production'))`, params: [re, sub.project_id, sub.env || 'production'] };
+        }
+        return { sql: `${topic} AND COALESCE(env, 'production') = 'production'${sub.topic_pattern.startsWith('app.') ? '' : ' AND project_id IS NULL'}`, params: [re] };
+    }
+
+    /**
+     * Per closed interval of `sub`'s gap with positions up to `upto` left: those positions (after_seq, min(until_seq,
+     * upto)], how many are still hot, how many the replay tier of this epoch holds and how many of those match the
+     * subscription (scopeSql). The rest of the positions are gone from both tiers (whether they matched is no longer known).
+     */
+    async function gapLoss(sub, scope, upto) {
+        const range = (t) => `${t}.seq > g.after_seq AND ${t}.seq <= LEAST(g.until_seq, ?)`;
+        const epochNow = "(SELECT value FROM store_epoch WHERE name = 'events')";
+        const rows = await db.prepare(`SELECT g.after_seq, LEAST(g.until_seq, ?) AS upto,
+                (SELECT COUNT(*) FROM events e WHERE ${range('e')}) AS hot,
+                (SELECT COUNT(*) FROM events_archive a WHERE ${range('a')} AND a.epoch = ${epochNow}) AS cold,
+                (SELECT COUNT(*) FROM events_archive a WHERE ${range('a')} AND a.epoch = ${epochNow} AND ${scope.sql}) AS matched
+            FROM subscription_gaps g WHERE g.subscription_id = ? AND g.until_seq IS NOT NULL AND g.after_seq < LEAST(g.until_seq, ?)`)
+            .all(upto, upto, upto, upto, ...scope.params, sub.id, upto);
+        return rows.map(r => {
+            const span = Number(r.upto) - Number(r.after_seq);
+            return { after: r.after_seq, upto: r.upto, expired: Number(r.matched), pruned: Math.max(0, span - Number(r.hot) - Number(r.cold)) };
+        });
+    }
+
+    /**
+     * The gap of a resumed subscription (in its transaction, the row locked): its closed intervals (subscription_gaps). A
+     * missed event is one there that matches the subscription and has no delivery row for it.
+     *   - hot ones are counted exactly ('keep'), queued ('deliver': at most `max` a call, an existing row is never reset, so
+     *     nothing already sent goes out twice) or dropped ('discard');
+     *   - a deliver then moves the intervals past the last position it queued (all of them when nothing is left): what is
+     *     behind is queued or lost, and the loss found there is kept in the rows. So an event it sent that retention moves
+     *     later is never counted lost, and a loss stays counted after the replay tier drops it;
+     *   - `expired` counts the matching ones retention moved to the replay tier and `pruned` the positions of a pause gone
+     *     from both tiers (whether they matched is no longer known): neither can be delivered, so the gap stays open
+     *     (complete: false) until the owner discards it, and is never reported complete.
+     * Returns { action: kept|queued|discarded, events, complete, expired, pruned }, or null when no gap is known.
+     */
+    async function resolveGap(sub, action, max) {
+        const known = await db.prepare('SELECT 1 AS one FROM subscription_gaps WHERE subscription_id = ? LIMIT 1').get(sub.id);
+        if (!known) return null;
+        const scope = scopeSql(sub);
+        const ALL = Number.MAX_SAFE_INTEGER;
+        const missedWhere = `EXISTS (SELECT 1 FROM subscription_gaps g WHERE g.subscription_id = ? AND e.seq > g.after_seq AND e.seq <= g.until_seq)
+            AND ${scope.sql} AND NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.event_id = e.id AND d.subscription_id = ?)`;
+        const missedParams = [sub.id, ...scope.params, sub.id];
+        let events;
+        let more = false;
+        if (action === 'deliver') {
+            // FOR KEY SHARE: a prune moving one of these rows away finishes first (the row then drops out), so a delivery
+            // is never written for an event that is gone. The subscription's own rows in seq order; one extra to know
+            // whether more remain. apps.deliverable is checked again: a replay never widens the scope.
+            const page = await db.prepare(`SELECT ${QUEUE_COLS} FROM events e WHERE ${missedWhere} ORDER BY e.seq LIMIT ? FOR KEY SHARE OF e`)
+                .all(...missedParams, max + 1);
+            more = page.length > max;
+            const rows = page.slice(0, max);
+            events = await queueRows(sub, rows.filter(r => apps.deliverable(sub, r)), clock.now(), true);
+            const through = more ? Number(rows[rows.length - 1].seq) : ALL;
+            for (const g of await gapLoss(sub, scope, through)) {
+                await db.prepare('UPDATE subscription_gaps SET after_seq = ?, expired = expired + ?, pruned = pruned + ? WHERE subscription_id = ? AND after_seq = ?')
+                    .run(g.upto, g.expired, g.pruned, sub.id, g.after);
+            }
+        } else {
+            events = Number((await db.prepare(`SELECT COUNT(*) AS n FROM events e WHERE ${missedWhere}`).get(...missedParams)).n);
+        }
+        const kept = await db.prepare('SELECT COALESCE(SUM(expired), 0) AS expired, COALESCE(SUM(pruned), 0) AS pruned FROM subscription_gaps WHERE subscription_id = ?').get(sub.id);
+        let expired = Number(kept.expired);
+        let pruned = Number(kept.pruned);
+        for (const g of await gapLoss(sub, scope, ALL)) {
+            expired += g.expired;
+            pruned += g.pruned;
+        }
+        const lost = expired + pruned > 0;
+        let complete;
+        if (action === 'keep') complete = !lost;
+        else if (action === 'discard') complete = true;
+        else complete = !more && !lost;
+        if (action === 'discard' || (action === 'deliver' && complete)) {
+            await db.prepare('DELETE FROM subscription_gaps WHERE subscription_id = ?').run(sub.id);
+        }
+        return { action: { keep: 'kept', deliver: 'queued', discard: 'discarded' }[action], events, complete, expired, pruned };
+    }
+
+    async function queueRows(sub, rows, now, keepExisting) {
         // ordering_key is written on an insert only: a row that already exists keeps the key its first fan-out gave it.
         const up = db.prepare(`INSERT INTO deliveries (event_id, subscription_id, seq, priority, attempt, status, next_attempt_at, ordering_key, carrier, created_at, updated_at)
             VALUES (?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?)
-            ON CONFLICT(event_id, subscription_id) DO UPDATE SET status = 'pending', attempt = 0, next_attempt_at = excluded.next_attempt_at,
-                last_error = NULL, last_status = NULL, delivered_at = NULL, carrier = excluded.carrier, updated_at = excluded.updated_at`);
+            ON CONFLICT(event_id, subscription_id) ${keepExisting ? 'DO NOTHING' : `DO UPDATE SET status = 'pending', attempt = 0, next_attempt_at = excluded.next_attempt_at,
+                last_error = NULL, last_status = NULL, delivered_at = NULL, carrier = excluded.carrier, updated_at = excluded.updated_at`}`);
+        let written = 0;
         for (const r of rows) {
             const envelope = { event_type: r.event_type, subject: { type: r.subject_type, id: r.subject_id }, actor: JSON.parse(r.actor), payload: JSON.parse(r.payload) };
             const resolved = policies ? await policies.resolve(r.event_type) : { policy: null };
@@ -718,10 +891,11 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
             if (decision && decision.record) await q.insertPlacement.run(decision.record.carrier_class, decision.record.ordering_key, decision.record.carrier, JSON.stringify(decision.record.result), decision.record.decided_at);
             let carrier = decision ? decision.carrier : null;
             if (planner && key && carrier) { const pin = await q.backlogCarrier.get(sub.id, key); if (pin && pin.carrier) carrier = pin.carrier; }
-            await up.run(r.id, sub.id, r.seq, PRIORITY_RANK[r.priority], now, key, carrier, now, now);
+            written += (await up.run(r.id, sub.id, r.seq, PRIORITY_RANK[r.priority], now, key, carrier, now, now)).changes;
         }
-        return rows.length;
-    });
+        // A replay counts what it was asked to queue; a gap's deliver what it newly wrote (an existing row is left alone).
+        return keepExisting ? written : rows.length;
+    }
 
     // The counts by status walk every delivery (1.35M rows on 2026-11-08: 350 ms, 482k heap fetches on the index-only
     // scan) and were asked for every few seconds (the two metric gauges per scrape, the readiness check and its details,
@@ -906,7 +1080,7 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
     return {
         db, insertBatch, redact, getEvent, resolvePolicy, revokedAt, lastSeq, oldestSeq, epoch, bumpEpoch, firstSeqSince, scan,
         createSubscription, getSubscription, listSubscriptions, listProjectSubscriptions, countSubscriptions, countProjectSubscriptions, setSubscriptionEnabled, rotateSubscriptionSecret,
-        claimDeliveries, claimDelivery, recordAttempt, getDelivery, listDeliveries, requeue, deliveryCounts, failingServiceSubscriptions,
+        claimDeliveries, claimDelivery, recordAttempt, getDelivery, listDeliveries, requeue, resumeSubscription, deliveryCounts, failingServiceSubscriptions,
         getCheckpoint, setCheckpoint, prune, ping, usage, flushUsage,
     };
 }

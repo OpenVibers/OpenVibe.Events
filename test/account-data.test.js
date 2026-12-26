@@ -44,8 +44,14 @@ async function insertArchived(db, { id, actor, subjectType, subjectId, payload }
     try {
         const accountData = create({ db: d.db });
         const missing = await uncovered(d.db, {
-            tables: [...TABLES, 'events'],
-            exempt: { account_data_events: 'the ledger of requests itself: which export and deletion Events applied' },
+            // Both tiers are handled by Events' own extraExport/extraErase (server/account-data.js), checked below.
+            tables: [...TABLES, 'events', 'events_archive'],
+            exempt: {
+                account_data_events: 'the ledger of requests itself: which export and deletion Events applied',
+                // server/api/policies.js writes req.principal.service || req.principal.sub of an operator service token;
+                // identity.service-token-claims@1 refuses a usr_ subject, so it is a service principal, never a person.
+                'delivery_policies.updated_by': 'the service principal (svc:, mod:, link:, agent:) that changed an operator delivery policy, never a person',
+            },
         });
         assert.deepStrictEqual(missing, [], `a table with a person column is neither covered nor exempted: ${missing.join(', ')}`);
 

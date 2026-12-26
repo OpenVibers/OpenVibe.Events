@@ -149,7 +149,9 @@ the resource index and the home stats bounds. `ov test` runs the same.
 - **The home page leaves only counts and names.** No payload, actor, subject id or principal in the stats.
 - **Don't wait on the database for the shell:** the stats read has a 1.5 s bound and a clear empty state;
   a slow read must not take the page down.
-- **One Events process owns the realtime fan-out.** A second process needs a shared fan-out design first.
+- **One Events process owns the realtime fan-out** by default. A second process on the same database needs
+  `REALTIME_STORE_TAIL_MS` (off by default): each gateway then reads live events from the store in seq order and a
+  carrier signal only wakes it. Without it a late remote row is dropped behind a later local one.
 
 ## Documentation
 
