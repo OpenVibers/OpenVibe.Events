@@ -340,6 +340,10 @@ function load(env = process.env) {
             // Browsers are replayed public events this recent only (0: none); older ones are a gap.
             publicReplaySeconds: Math.max(0, int(env.REALTIME_PUBLIC_REPLAY_SECONDS, 300)),
             allowAnonymous: env.REALTIME_ALLOW_ANONYMOUS !== 'false',
+            // Live events read from the store in seq order every this many ms and on every local or carrier signal, so
+            // several Events processes on one database send the same order (server/realtime.js). 0 (the default): off,
+            // a process sends the rows it publishes or a carrier hands it, as before.
+            storeTailMs: Math.max(0, int(env.REALTIME_STORE_TAIL_MS, 0)),
             // Extra exact origins allowed besides https://*.openvibe.* (dev: http://localhost:3000).
             extraOrigins: list(env.REALTIME_CORS_ORIGINS, []),
         },
