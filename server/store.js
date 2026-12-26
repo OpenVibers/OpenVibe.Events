@@ -898,20 +898,18 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         return keepExisting ? written : rows.length;
     }
 
-    // The counts by status walk every delivery (1.35M rows on 2026-11-08: 350 ms, 482k heap fetches on the index-only
-    // scan) and were asked for every few seconds (the two metric gauges per scrape, the readiness check and its details,
-    // the home and the status API: 414k calls in 35 days, 289 minutes of database time). One heap pass computes all four
-    // with FILTER (the index-only scan was slower; a status index has nothing to cover), callers at the same moment
-    // share one query, and in production its answer is kept countsCacheMs (60 s; config.countsCacheMs). Elsewhere every
-    // call counts, so a test reads its own writes.
+    // Count the rare outstanding rows exactly using the partial status index. The much larger
+    // delivered population is an estimate from PostgreSQL's last table statistics minus outstanding;
+    // it is a display/monitoring count, never proof of an individual delivery or an accounting total.
+    // Keep the four numeric fields and the same per-process cache/fresh behavior.
     const COUNTS_MS = Math.max(0, Number(countsCacheMs) || 0);
     let counted = null;   // { at, value } or { at, pending }
     async function countDeliveries() {
         const r = await db.prepare(`SELECT count(*) FILTER (WHERE status = 'pending') AS pending,
-                                           count(*) FILTER (WHERE status = 'delivered') AS delivered,
                                            count(*) FILTER (WHERE status = 'failed') AS failed,
-                                           count(*) FILTER (WHERE status = 'dead') AS dead
-                                      FROM deliveries`).get();
+                                           count(*) FILTER (WHERE status = 'dead') AS dead,
+                                           GREATEST(0, round(COALESCE((SELECT reltuples FROM pg_class WHERE oid = 'deliveries'::regclass), 0))::bigint - count(*)) AS delivered
+                                      FROM deliveries WHERE status <> 'delivered'`).get();
         return { pending: Number(r.pending), delivered: Number(r.delivered), failed: Number(r.failed), dead: Number(r.dead) };
     }
     async function deliveryCounts({ fresh = false } = {}) {
@@ -936,36 +934,40 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
      */
     async function failingServiceSubscriptions({ windowMs = DAY_MS, limit = 100 } = {}) {
         const cutoff = clock.now() - windowMs;
+        // The newest delivery's creation time (not sequence alone) establishes a nonempty recent window.
+        // Stop each per-subscription probe at its first witness; any non-4xx recent row, even one with
+        // no status, disqualifies the subscription, and an older 4xx is still required.
         const rows = await db.prepare(`
-            WITH recent AS (
-                SELECT d.subscription_id,
-                       BOOL_AND(COALESCE(d.last_status, 0) BETWEEN 400 AND 499) AS all_4xx
-                  FROM deliveries d
-                  JOIN subscriptions s ON s.id = d.subscription_id
-                 WHERE s.project_id IS NULL
-                   AND s.consumer NOT LIKE 'app:%'
-                   AND d.created_at >= ?
-                 GROUP BY d.subscription_id
-            )
             SELECT s.id, s.consumer AS owner, l.last_status
-              FROM recent r
-              JOIN subscriptions s ON s.id = r.subscription_id
+              FROM subscriptions s
               JOIN LATERAL (
-                  SELECT d.last_status
+                  SELECT d.last_status, d.created_at
                     FROM deliveries d
                    WHERE d.subscription_id = s.id
                    ORDER BY d.created_at DESC, d.seq DESC, d.event_id DESC
                    LIMIT 1
               ) l ON true
-             WHERE r.all_4xx
-               AND EXISTS (
-                   SELECT 1 FROM deliveries old
-                    WHERE old.subscription_id = s.id
-                      AND old.created_at < ?
-                      AND old.last_status BETWEEN 400 AND 499
-               )
+              LEFT JOIN LATERAL (
+                  SELECT 1 AS found
+                    FROM deliveries d
+                   WHERE d.subscription_id = s.id AND d.created_at >= ?
+                     AND COALESCE(d.last_status, 0) NOT BETWEEN 400 AND 499
+                   ORDER BY d.created_at DESC
+                   LIMIT 1
+              ) other ON true
+              JOIN LATERAL (
+                  SELECT 1 AS found
+                    FROM deliveries old
+                   WHERE old.subscription_id = s.id AND old.created_at < ?
+                     AND old.last_status BETWEEN 400 AND 499
+                   ORDER BY old.created_at DESC
+                   LIMIT 1
+              ) prior ON true
+             WHERE s.project_id IS NULL AND s.consumer NOT LIKE 'app:%'
+               AND l.created_at >= ? AND l.last_status BETWEEN 400 AND 499
+               AND other.found IS NULL
              ORDER BY s.id
-             LIMIT ?`).all(cutoff, cutoff, limit);
+             LIMIT ?`).all(cutoff, cutoff, cutoff, limit);
         return rows.map((row) => ({ id: String(row.id), owner: String(row.owner), last_status: row.last_status == null ? null : Number(row.last_status) }));
     }
 

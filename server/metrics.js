@@ -21,7 +21,7 @@ function createMetrics({ store }) {
     let realtime = null;
 
     registry.gauge({
-        name: 'events_deliveries', help: 'Deliveries by status', labelNames: ['status'],
+        name: 'events_deliveries', help: 'Deliveries by status (delivered is approximate)', labelNames: ['status'],
         collect: async () => Object.entries(await store.deliveryCounts()).map(([status, value]) => ({ labels: { status }, value })),
     });
     registry.gauge({ name: 'events_dlq_depth', help: 'Dead deliveries (the DLQ) waiting for replay', collect: async () => (await store.deliveryCounts()).dead });

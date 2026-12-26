@@ -288,7 +288,8 @@ t('backpressure: one in flight per subscription, <= maxInflight (20) overall', a
         // Both peaks include all 75 deliveries, not just the blocked first wave.
         assert.strictEqual(peak, 20, `peak in flight ${peak}`);
         assert.strictEqual(perSubPeak, 1, 'never two in flight for one subscription, across every batch');
-        assert.strictEqual((await bp.store.deliveryCounts({ fresh: true })).delivered, 75);
+        // The status gauge estimates delivered; assert the exact fixture row count for this completion proof.
+        assert.strictEqual(Number((await bp.db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE status = 'delivered'").get()).n), 75);
     } finally {
         clearTimeout(gateFailsafe);
         releaseGate();

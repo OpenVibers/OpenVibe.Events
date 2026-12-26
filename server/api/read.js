@@ -158,6 +158,8 @@ function readRouter({ store, auth, worker, limits }) {
         const afterSeq = intParam(req.query.after_seq, 0, 0, Number.MAX_SAFE_INTEGER);
         if (Number.isNaN(limit) || Number.isNaN(afterSeq)) return http.sendProblem(res, 400, 'events.bad_request', { detail: 'bad limit or after_seq', ctx: req.ov });
         const rows = await store.listDeliveries({ status, subscriptionId: req.query.subscription_id ? String(req.query.subscription_id) : undefined, limit, afterSeq });
+        // Keep the existing result shape; the response header identifies the approximate headline count.
+        res.set('X-OpenVibe-Approximate-Counts', 'delivered');
         return res.json({
             deliveries: rows.map(d => ({
                 event_id: d.event_id,
