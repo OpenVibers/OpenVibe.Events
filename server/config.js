@@ -42,9 +42,37 @@ function declaredForeignTypes() {
     return out;
 }
 const DECLARED_FOREIGN_TYPES = declaredForeignTypes();
+/**
+ * Every namespace the pinned Contracts registers, with who holds it: each service manifest's own namespace
+ * (events, git, studio, ... whether or not it is a default source here) and the namespace of each foreign
+ * type a manifest declares (views, held by media's exact views.milestone grant). A shared prefix may claim
+ * none of them. The network's own families (DEFAULT_SHARED_PREFIXES: share.* that Network publishes, the
+ * agent.* and agents.* agent namespaces) appear only as declared foreign types and stay legitimate aliases.
+ */
+function registeredNamespaces(aliases) {
+    const out = new Map();
+    let manifests = [];
+    try { manifests = contracts.services.manifests || []; } catch { /* no manifest */ }
+    for (const m of manifests) {
+        const id = m && (m.id || m.service);
+        if (id) out.set(namespaceOf(id), `source "${id}"`);
+    }
+    for (const [id, types] of DECLARED_FOREIGN_TYPES) {
+        for (const t of types) {
+            const ns = t.split('.')[0];
+            if (!out.has(ns) && !aliases.includes(`${ns}.`)) out.set(ns, `the exact ${t} grant of source "${id}"`);
+        }
+    }
+    return out;
+}
 const declaredFor = (source) => DECLARED_FOREIGN_TYPES.get(source) || new Set();
-// The producer's own namespace is a prefix; a declared foreign type is allowed as that exact type, never its namespace.
-const prefixesFor = (source) => [...new Set([`${namespaceOf(source)}.`, ...declaredFor(source)])];
+// The producer's own namespace is a prefix; a declared foreign type is allowed as that EXACT type
+// only (sourceExactTypes at publish), never as a prefix into its owner's namespace.
+const prefixesFor = (source) => [`${namespaceOf(source)}.`];
+const exactTypesFor = (source) => [...declaredFor(source)];
+// ai.activity is the shared first-party rollup feed (plan-ai-activity-1217): the site each
+// producer may claim is bound to its authenticated source at publish (server/api/publish.js).
+const ACTIVITY_SITES = { ai: 'ai', blog: 'blog', bot: 'bot', codes: 'codes', live: 'live', media: 'media', 'media-hub': 'media' };
 const DEFAULT_SOURCES = ['live', 'media', 'network', 'community', 'chat', 'openre', 'billing', 'tips',
     'vip', 'ai', 'games', 'tools', 'codes', 'host', 'sources', 'search',
     // Publication products (Waves 16-19): each publishes <product>.<type>.<action> via openvibe-publishing.
@@ -111,6 +139,7 @@ const DEFAULT_SOURCES = ['live', 'media', 'network', 'community', 'chat', 'openr
  * replaces the default.
  */
 const DEFAULT_SHARED_PREFIXES = ['provider.', 'share.', 'agent.', 'agents.'];
+const REGISTERED_NAMESPACES = registeredNamespaces(DEFAULT_SHARED_PREFIXES);
 
 
 function sourcePrefixes(env) {
@@ -127,11 +156,19 @@ function sourcePrefixes(env) {
         const own = namespaceOf(source);
         const foreign = [...declaredFor(source)];
         for (const p of prefixes) {
-            const ok = typeof p === 'string' && (p.split('.')[0] === own || foreign.some((t) => p === t || p.startsWith(`${t}.`)));
+            // Own prefixes must be segment-bound (trailing dot): "live" would also match livehelp.*.
+            const ok = typeof p === 'string' && ((p.split('.')[0] === own && p.endsWith('.')) || foreign.some((t) => p === t || p.startsWith(`${t}.`) || t.startsWith(p)));
             if (!ok) {
-                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must start with "${own}." (or be an event type its Contracts manifest declares)`);
+                throw new Error(`EVENTS_SOURCE_PREFIXES: prefix "${p}" of ${source} must be a segment-bound "${own}." prefix (or an event type its Contracts manifest declares)`);
             }
         }
+        // Declared foreign types ride the exact-type grant, never the prefix map: an env entry equal
+        // to, under, or above a declared type (views.milestone, views.milestone.sub, views.) must not
+        // widen into a prefix grant over the owner's namespace. Foreign-related entries are dropped
+        // from the prefix list (the exact grant still covers the declared type itself); a source left
+        // with no prefixes publishes only its exact declared types. Narrow own-namespace policies
+        // (live.stream.) are untouched.
+        map[source] = prefixes.filter((p) => p.split('.')[0] === own && p.endsWith('.'));
     }
     return map;
 }
@@ -142,9 +179,15 @@ function sharedPrefixes(env, map) {
         if (!/^[a-z][a-z0-9-]*\.$/.test(p)) throw new Error(`EVENTS_SHARED_PREFIXES: bad prefix "${p}"`);
         const source = p.slice(0, -1);
         if (source === 'app' || source.startsWith('app-')) throw new Error(`EVENTS_SHARED_PREFIXES: "${p}" is reserved for developer apps`);
-        if (Object.keys(map).some((k) => namespaceOf(k) === source)) {
+        // Registered namespaces stay reserved even when an explicit policy omits the source: omitting
+        // ai from the map must not free "ai." for anyone to claim as a shared prefix.
+        if ([...DEFAULT_SOURCES, ...Object.keys(map)].some((k) => namespaceOf(k) === source)) {
             throw new Error(`EVENTS_SHARED_PREFIXES: "${p}" belongs to source "${source}", not to the network`);
         }
+        // So do the namespaces the pinned Contracts registers but this list does not name (events.*,
+        // git.*, views.*): a shared prefix there would let every service publish into them.
+        const holder = REGISTERED_NAMESPACES.get(source);
+        if (holder) throw new Error(`EVENTS_SHARED_PREFIXES: "${p}" belongs to ${holder}, not to the network`);
     }
     return out;
 }
@@ -233,6 +276,11 @@ function load(env = process.env) {
         pruneIntervalMs: int(env.EVENTS_PRUNE_INTERVAL_MS, 60 * 60 * 1000),
 
         sourcePrefixes: prefixes,
+        // Exact foreign grants derive from the manifests for every known source, independent of any
+        // explicit prefix policy: an env map that omits a source (or narrows it to exact-only) does
+        // not strip its declared types.
+        sourceExactTypes: Object.fromEntries([...new Set([...DEFAULT_SOURCES, ...Object.keys(prefixes)])].map((src) => [src, exactTypesFor(src)])),
+        activitySites: ACTIVITY_SITES,
         sharedPrefixes: sharedPrefixes(env, prefixes),
         maxBatch: 100,
         maxPayloadBytes: int(env.EVENTS_MAX_PAYLOAD_BYTES, 64 * 1024),
