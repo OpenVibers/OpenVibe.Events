@@ -56,8 +56,9 @@ async function snapshot(db, ids) {
     try {
         const accountData = create({ db: d.db });
         const missing = await uncovered(d.db, {
-            // Both tiers are handled by Events' own extraExport/extraErase (server/account-data.js), checked below.
-            tables: [...TABLES, 'events', 'events_archive'],
+            // Both tiers are handled by Events' own extraExport/extraErase (server/account-data.js), checked below: they
+            // export and erase by the subject column (subject_type 'user', subject_id), as well as the actor and payload.
+            tables: [...TABLES, { table: 'events', handles: ['subject_id'] }, { table: 'events_archive', handles: ['subject_id'] }],
             exempt: {
                 account_data_events: 'the ledger of requests itself: which export and deletion Events applied',
                 // server/api/policies.js writes req.principal.service || req.principal.sub of an operator service token;
