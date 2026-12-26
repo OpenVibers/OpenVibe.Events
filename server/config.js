@@ -366,6 +366,14 @@ function load(env = process.env) {
             clientSecret: env.OV_OAUTH_CLIENT_SECRET || '',
         },
 
+        // Analytics P1 collect (plan-analytics-1219): the SDK collector posts one bounded event per
+        // finished request to Network's ingest, with Events' own service token (network.analytics.ingest).
+        // Unset ANALYTICS_INGEST_URL: off, nothing mounted or sent (see ./analytics-collect.js).
+        analytics: {
+            ingestUrl: (env.ANALYTICS_INGEST_URL || '').trim().replace(/\/+$/, ''),
+            visitorKey: String(env.ANALYTICS_VISITOR_KEY || '').trim(),
+        },
+
         // The account-data consumer (ADR-033): Events' own subscription to the two account topics, delivered back to
         // POST /internal/events. Unset: the route is off and the account events do not reach Events.
         accountData: {

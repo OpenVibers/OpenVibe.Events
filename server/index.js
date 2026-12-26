@@ -23,6 +23,7 @@ const { createMetrics } = require('./metrics');
 const { createGuardedPost } = require('./egress');
 const { createBillingReadings } = require('./billing');
 const { createIndexNow } = require('openvibe-shared/indexnow');
+const { createAnalyticsCollect } = require('./analytics-collect');
 const indexnowNotify = require('./indexnow-notify');
 const { gracefulStop, telemetry } = require('openvibe-sdk/service');
 const { createPgTelemetrySink, startTelemetryRetention } = require('openvibe-sdk/telemetry');
@@ -71,7 +72,11 @@ async function start({
     const accountSend = config.oauth && config.oauth.clientSecret
         ? createNetworkSender({ networkInternalUrl: config.networkInternalUrl, clientId: config.oauth.clientId, clientSecret: config.oauth.clientSecret, fetch: fetchImpl })
         : null;
-    const app = createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLookup, clock, log, valkey, policies, planner, carriers, indexnow, accountData, accountSend });
+    // Analytics P1 collect (plan-analytics-1219): created once at boot from ANALYTICS_INGEST_URL +
+    // ANALYTICS_VISITOR_KEY + Events' own OAuth client. Unset → inert; misconfigured → warned and inert,
+    // never a boot failure (server/analytics-collect.js owns the rules).
+    const analyticsCollect = createAnalyticsCollect({ config, fetchImpl, log });
+    const app = createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLookup, clock, log, valkey, policies, planner, carriers, indexnow, accountData, accountSend, analyticsCollect });
     app.locals.indexnow = indexnow;
     // The pages crawlers see change only with a release, so this boot is the moment to announce them.
     // A no-op without INDEXNOW_KEY.
@@ -174,6 +179,7 @@ async function start({
         policies.stop();
         await carriers.stop().catch(() => {});
         await realtime.stop();
+        await analyticsCollect.stop();
         keys.stop();
         await worker.stop();
         if (server) {
@@ -184,7 +190,7 @@ async function start({
         if (!givenDb) await db.close();
     }
 
-    return { config, db, store, keys, keyLoaded, auth, worker, realtime, metrics, app, server, policies, carriers, planner, valkey, close, prune, firstPrune, flushUsage, billing };
+    return { config, db, store, keys, keyLoaded, auth, worker, realtime, metrics, app, server, policies, carriers, planner, valkey, analyticsCollect, close, prune, firstPrune, flushUsage, billing };
 }
 
 if (require.main === module) {
