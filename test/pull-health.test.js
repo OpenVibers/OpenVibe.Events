@@ -34,8 +34,8 @@ t('capability grants: exact or family wildcard; contracts decide ids they know',
     assert.strictEqual(allows({ cap: ['media.object.upload'] }, 'media.object.upload').allowed, true, 'known ids go through contracts');
 });
 
-t('config: every source prefix must start with the source', () => {
-    assert.throws(() => load({ EVENTS_SOURCE_PREFIXES: JSON.stringify({ live: ['media.'] }) }), /must start with "live\."/);
+t('config: every source prefix must be segment-bound to the source', () => {
+    assert.throws(() => load({ EVENTS_SOURCE_PREFIXES: JSON.stringify({ live: ['media.'] }) }), /must be a segment-bound "live\." prefix/);
     const c = load({ EVENTS_SOURCE_PREFIXES: JSON.stringify({ live: ['live.stream.'] }) });
     assert.deepStrictEqual(c.sourcePrefixes, { live: ['live.stream.'] });
     assert.strictEqual(load({}).port, 4300);

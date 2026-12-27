@@ -41,6 +41,8 @@ const { boot, request } = require('./helpers');
         const h = await boot({ worker: 'on', db });
         try {
             assert.strictEqual(held, 1, 'the first prune started and is waiting on its delete');
+            assert.strictEqual(h.prune(), h.firstPrune, 'another timer tick joins the active sweep');
+            assert.strictEqual(held, 1, 'no second deletion starts while the first sweep is active');
             const r = await request(h.base, 'GET', '/api/health');
             assert.strictEqual(r.status, 200, 'the server answers while the first prune runs');
             release();

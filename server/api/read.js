@@ -158,6 +158,9 @@ function readRouter({ store, auth, worker, limits }) {
         const afterSeq = intParam(req.query.after_seq, 0, 0, Number.MAX_SAFE_INTEGER);
         if (Number.isNaN(limit) || Number.isNaN(afterSeq)) return http.sendProblem(res, 400, 'events.bad_request', { detail: 'bad limit or after_seq', ctx: req.ov });
         const rows = await store.listDeliveries({ status, subscriptionId: req.query.subscription_id ? String(req.query.subscription_id) : undefined, limit, afterSeq });
+        // Keep the existing result shape; mark an approximate headline only when it is estimated.
+        const snapshot = await store.deliveryCountSnapshot();
+        if (snapshot.deliveredApproximate) res.set('X-OpenVibe-Approximate-Counts', 'delivered');
         return res.json({
             deliveries: rows.map(d => ({
                 event_id: d.event_id,
@@ -170,7 +173,7 @@ function readRouter({ store, auth, worker, limits }) {
                 last_error: d.last_error,
                 delivered_at: d.delivered_at ? new Date(d.delivered_at).toISOString() : null,
             })),
-            counts: await store.deliveryCounts(),
+            counts: snapshot.counts,
         });
     });
 

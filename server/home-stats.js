@@ -5,7 +5,7 @@
  *
  *   createHomeStats({ store, now, ttlMs, log }) → { read() }
  *   read() → { day, week, types, services: [{ ns, n }], public: [{ type, n, last }],
- *             subscriptions, consumers, delivered, dead } | null
+ *             subscriptions, consumers, delivered, deliveredApproximate, dead } | null
  *
  * Only counts and names leave this module: never a payload, an actor, a subject id or a publisher's principal. The
  * per-type list is the events whose visibility is `public` (the Contracts registry's own word); the
@@ -27,11 +27,11 @@ function createHomeStats({ store, now = () => Date.now(), ttlMs = 5 * 60 * 1000,
         // The week in one pass, by type and visibility (1.4 s on 1.1M events, 2026-11-02): the services, the number of
         // types and the public list all come from it. Three reads did the same, and COUNT(DISTINCT event_type) alone
         // took 7 s, past the query timeout, so the home waited 1.5 s on every request and showed no figures.
-        const [dayRow, byType, subs, counts] = await Promise.all([
+        const [dayRow, byType, subs, snapshot] = await Promise.all([
             db.prepare('SELECT COUNT(*) AS n FROM events WHERE received_at > ?').get(day),
             db.prepare('SELECT event_type, visibility, COUNT(*) AS n, MAX(received_at) AS last FROM events WHERE received_at > ? GROUP BY 1, 2').all(week),
             db.prepare('SELECT COUNT(*) AS n, COUNT(DISTINCT consumer) AS c FROM subscriptions WHERE enabled = 1').get(),
-            store.deliveryCounts(),
+            store.deliveryCountSnapshot(),
         ]);
         const byNs = new Map();
         const types = new Set();
@@ -59,8 +59,9 @@ function createHomeStats({ store, now = () => Date.now(), ttlMs = 5 * 60 * 1000,
             public: [...pub.values()].sort(byCount),
             subscriptions: Number(subs.n),
             consumers: Number(subs.c),
-            delivered: Number(counts.delivered || 0),
-            dead: Number(counts.dead || 0),
+            delivered: Number(snapshot.counts.delivered || 0),
+            deliveredApproximate: snapshot.deliveredApproximate,
+            dead: Number(snapshot.counts.dead || 0),
             measuredAt: t,
         };
     }

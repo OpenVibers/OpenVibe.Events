@@ -32,6 +32,7 @@
  * public (403 events.publication_visibility otherwise; a listable noindex post stays public); unpublished, deleted
  * and a look-alike type under the same prefix are never public (403 events.publication_not_registered).
  */
+const crypto = require('crypto');
 const express = require('express');
 const { validate, http, catalog } = require('openvibe-contracts');
 const { StoreError } = require('../store');
@@ -102,12 +103,54 @@ function publishRouter({ config, store, auth, worker, realtime, limits, fabric =
             return { status: 403, code: 'events.source_mismatch', detail: `source "${env.source}" is not the calling service "${principal.service}"` };
         }
         const prefixes = config.sourcePrefixes[env.source];
-        if (!prefixes) return { status: 403, code: 'events.unknown_source', detail: `source "${env.source}" may not publish events` };
+        const exact = (config.sourceExactTypes || {})[env.source] || [];
+        // An explicit policy may omit a source from the prefix map entirely: its declared exact
+        // types still stand (config restores them), it just owns no namespace prefixes.
+        if (!prefixes && !exact.length) return { status: 403, code: 'events.unknown_source', detail: `source "${env.source}" may not publish events` };
         // A source owns its own namespace; a network-wide prefix (server/config sharedPrefixes, e.g.
         // provider.* for storage provider telemetry) may be published by any first-party service.
-        const allowed = [...prefixes, ...(config.sharedPrefixes || [])];
-        if (!allowed.some(p => env.event_type.startsWith(p))) {
+        // A declared foreign type (Contracts manifest) is granted as that EXACT type only — prefix
+        // matching is reserved for namespaces, so a declaration never opens the owner's whole space.
+        const allowed = [...(prefixes || []), ...(config.sharedPrefixes || [])];
+        if (!allowed.some(p => env.event_type.startsWith(p)) && !exact.includes(env.event_type)) {
             return { status: 403, code: 'events.type_not_allowed', detail: `${env.source} may publish ${allowed.map(p => `${p}*`).join(', ')} only, not ${env.event_type}` };
+        }
+        // ai.activity is the shared rollup feed, enforced before any grant is relied on: raw events
+        // are internal only, must match the pinned ai.activity@1 payload, and the claimed site must
+        // be the authenticated producer's own site (config.activitySites).
+        if (env.event_type === 'ai.activity') {
+            // A trace independent of identifying sibling events in the same batch/request: neither
+            // the batch header trace nor a producer-preset value links this row to its neighbours
+            // in reads, replay or delivery. (Producers preset one too; Events guarantees it.)
+            env.trace_id = crypto.randomBytes(16).toString('hex');
+            if (env.visibility !== 'internal') {
+                return { status: 403, code: 'events.activity_visibility', detail: 'ai.activity raw events are internal only' };
+            }
+            if (env.version !== 1) {
+                return { status: 422, code: 'events.invalid_activity', detail: 'ai.activity envelopes are version 1' };
+            }
+            // Service-only metadata: neither actor nor subject may identify a person, a run, a post
+            // or anything smaller than the publishing service itself — identifiers there are carried
+            // into internal reads, replay and delivery, outside the rollup's anonymity.
+            const actor = env.actor || {};
+            const subject = env.subject || {};
+            if (actor.type !== 'service' || actor.id !== env.source || subject.type !== 'service' || subject.id !== env.source) {
+                return { status: 403, code: 'events.activity_metadata', detail: 'ai.activity actor and subject must be the publishing service itself' };
+            }
+            // Anonymous until both tiers support export and erasure of consented identities: a
+            // payload naming a person would survive account erasure in the envelope scans. Checked
+            // before schema validation so a named payload is refused as an identity, not a shape error.
+            if (env.payload && env.payload.actor != null) {
+                return { status: 403, code: 'events.activity_identity', detail: 'ai.activity stays anonymous: payload.actor must be null' };
+            }
+            const av = validate('ai.activity@1', env.payload);
+            if (!av.valid) {
+                return { status: 422, code: 'events.invalid_activity', detail: 'payload does not match ai.activity@1', errors: av.errors };
+            }
+            const site = (config.activitySites || {})[env.source];
+            if (!site || env.payload.site !== site) {
+                return { status: 403, code: 'events.activity_site', detail: `${env.source} may not publish ai.activity for site "${env.payload && env.payload.site}"` };
+            }
         }
         const publication = checkPublicPublication(env);
         if (publication) return publication;

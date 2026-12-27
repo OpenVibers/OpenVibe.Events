@@ -303,6 +303,162 @@ t('task state log keeps queued, built, imported, merged and deployed separate wi
     }
 });
 
+t('an enqueue retry that loses the race to its first try answers that task with 200, not a 500', async () => {
+    // On PostgreSQL two tries with one request_id both miss the replay lookup, and the later insert waits on the
+    // unique request_id index until the first commits. This wraps the lookup so the first try commits right after
+    // the retry's lookup missed: the exact interleaving, on PGlite and PostgreSQL alike.
+    const testdb = await require('./db').testDb();
+    const db = testdb.db;
+    const prepare = db.prepare.bind(db);
+    let firstTry = null;
+    db.prepare = (text) => {
+        const stmt = prepare(text);
+        if (!/FROM agent_tasks WHERE enqueue_request_id = \?/.test(text)) return stmt;
+        const wrapped = Object.create(stmt);
+        wrapped.get = async (requestId) => {
+            const row = await stmt.get(requestId);
+            if (!row && requestId === 'race-enq' && !firstTry) {
+                firstTry = 'task_first_try';
+                await prepare(`INSERT INTO agent_tasks (id, kind, payload, status, revision, enqueue_request_id, created_at, updated_at)
+                    VALUES (?, 'fix', 'null', 'queued', 1, ?, 1, 1)`).run(firstTry, requestId);
+                await prepare(`INSERT INTO agent_task_states (task_id, state, source, head_sha, recorded_at)
+                    VALUES (?, 'queued', 'enqueue', NULL, 1)`).run(firstTry);
+            }
+            return row;
+        };
+        return wrapped;
+    };
+    const saved = h;
+    h = await boot({ db });
+    try {
+        const retry = await request(h.base, 'POST', '/internal/agent-tasks', { token: enqueueTok, body: { kind: 'fix', payload: null, request_id: 'race-enq' } });
+        assert.strictEqual(retry.status, 200, retry.text);
+        assert.strictEqual(retry.body.task_id, firstTry, 'the retry answers the task its first try made');
+        assert.strictEqual(retry.body.status, 'queued');
+        const tasks = await prepare(`SELECT id FROM agent_tasks WHERE enqueue_request_id = ?`).all('race-enq');
+        assert.deepStrictEqual(tasks.map((x) => x.id), [firstTry], 'one task for one request_id');
+        const read = await request(h.base, 'GET', `/internal/agent-tasks/${firstTry}`, { token: enqueueTok });
+        assert.deepStrictEqual(read.body.state_log.map((x) => x.state), ['queued'], 'the losing try left no extra queued row');
+    } finally {
+        await h.stop();
+        await testdb.close();
+        h = saved;
+    }
+});
+
+t('a report_progress retry that loses the race to its first try answers the stored renewal, not request_conflict', async () => {
+    // The twin of the enqueue race: two report_progress tries with one request_id both miss the stored answer, the
+    // first commits, and the later one's insert of the same (worker, request_id) is refused. This wraps the stored
+    // answer lookup so the first try commits right after the retry's lookup missed, on PGlite and PostgreSQL alike.
+    const testdb = await require('./db').testDb();
+    const db = testdb.db;
+    const prepare = db.prepare.bind(db);
+    let firstAnswer = null;
+    let claimToken = null;
+    db.prepare = (text) => {
+        const stmt = prepare(text);
+        if (!/FROM agent_requests WHERE worker = \? AND request_id = \?/.test(text)) return stmt;
+        const wrapped = Object.create(stmt);
+        wrapped.get = async (who, requestId) => {
+            const row = await stmt.get(who, requestId);
+            if (!row && requestId === 'race-prog' && !firstAnswer) {
+                firstAnswer = await call(worker, 'report_progress', { claim_token: claimToken, request_id: 'race-prog-first' });
+                await prepare(`INSERT INTO agent_requests (worker, request_id, response, created_at) VALUES (?, ?, ?, 1)`)
+                    .run(who, requestId, JSON.stringify(firstAnswer.structuredContent));
+            }
+            return row;
+        };
+        return wrapped;
+    };
+    const saved = h;
+    h = await boot({ db });
+    try {
+        await enqueue('fix', null, 'race-prog-task');
+        claimToken = (await call(worker, 'claim_tasks', {})).structuredContent.tasks[0].claim_token;
+        const retry = await call(worker, 'report_progress', { claim_token: claimToken, request_id: 'race-prog' });
+        assert.ok(firstAnswer, 'the first try ran inside the window');
+        assert.notStrictEqual(retry.isError, true, JSON.stringify(retry));
+        assert.deepStrictEqual(retry.structuredContent, firstAnswer.structuredContent, 'the retry answers what its first try stored');
+        const later = await call(worker, 'report_progress', { claim_token: claimToken, request_id: 'race-prog' });
+        assert.deepStrictEqual(later.structuredContent, firstAnswer.structuredContent, 'the same answer a later retry gets');
+    } finally {
+        await h.stop();
+        await testdb.close();
+        h = saved;
+    }
+});
+
+t('a report_progress that loses its request_id to a claim racing it stays request_conflict and never answers the claim record', async () => {
+    // The race catch above answers the stored renewal; when the request_id was taken by a claim meanwhile, the stored
+    // record is that claim's (task ids and claim time), not a renewal. This wraps the stored answer lookup so a claim
+    // with the same request_id commits right after the progress try's lookup missed, on PGlite and PostgreSQL alike.
+    const testdb = await require('./db').testDb();
+    const db = testdb.db;
+    const prepare = db.prepare.bind(db);
+    let raced = false;
+    let claimed = null;
+    let claimToken = null;
+    db.prepare = (text) => {
+        const stmt = prepare(text);
+        if (!/FROM agent_requests WHERE worker = \? AND request_id = \?/.test(text)) return stmt;
+        const wrapped = Object.create(stmt);
+        wrapped.get = async (who, requestId) => {
+            const row = await stmt.get(who, requestId);
+            if (!row && requestId === 'race-mixed' && !raced) {
+                raced = true;
+                claimed = await call(worker, 'claim_tasks', { limit: 1, request_id: 'race-mixed' });
+            }
+            return row;
+        };
+        return wrapped;
+    };
+    const saved = h;
+    h = await boot({ db });
+    try {
+        await enqueue('fix', null, 'race-mixed-a');
+        await enqueue('fix', null, 'race-mixed-b');
+        claimToken = (await call(worker, 'claim_tasks', { limit: 1 })).structuredContent.tasks[0].claim_token;
+        const progress = await call(worker, 'report_progress', { claim_token: claimToken, request_id: 'race-mixed' });
+        assert.ok(raced && claimed && claimed.structuredContent.tasks.length === 1, 'the claim ran inside the window');
+        assert.strictEqual(toolErr(progress), 'request_conflict');
+        assert.ok(!progress.structuredContent.claimed_task_ids, 'the claim record is never answered as a renewal');
+        const replay = await call(worker, 'claim_tasks', { limit: 1, request_id: 'race-mixed' });
+        assert.deepStrictEqual(replay.structuredContent.tasks.map((x) => x.task_id), claimed.structuredContent.tasks.map((x) => x.task_id),
+            'the request_id still replays the claim that holds it');
+    } finally {
+        await h.stop();
+        await testdb.close();
+        h = saved;
+    }
+});
+
+t('claim_tasks tries sent at once with one batch_id all answer the same batch: no 500, no empty answer beside it', async () => {
+    // On PostgreSQL concurrent tries with one batch_id both missed the stored batch and claimed side by side: one
+    // stored the batch, the others answered 500 on its key or an empty batch while the tasks stayed leased unseen.
+    const saved = h;
+    h = await boot();
+    try {
+        for (let round = 0; round < 4; round++) {
+            for (let i = 0; i < 2; i++) await enqueue('fix', { round, i }, `batch-race-${round}-${i}`);
+            const answers = await Promise.all(Array.from({ length: 3 }, () => rpc(worker, 'tools/call', { name: 'claim_tasks', arguments: { batch_id: `batch-race-${round}`, limit: 2 } })));
+            const sets = answers.map((r) => {
+                assert.strictEqual(r.status, 200, r.text);
+                assert.notStrictEqual(r.body.result.isError, true, JSON.stringify(r.body.result));
+                return r.body.result.structuredContent.tasks.map((x) => x.task_id).sort().join(',');
+            });
+            assert.strictEqual(sets[0].split(',').length, 2, `round ${round}: the batch holds both tasks`);
+            assert.deepStrictEqual(sets, [sets[0], sets[0], sets[0]], `round ${round}: every try answers the one batch`);
+            const live = await rpc(worker, 'tools/call', { name: 'claim_tasks', arguments: { batch_id: `batch-race-${round}` } });
+            for (const x of live.body.result.structuredContent.tasks) {
+                await call(worker, 'submit_result', { claim_token: x.claim_token, revision: 1, outcome: 'blocked', body: 'done', evidence: { model: 'm', effort: 'e', run_ref: 'r' } });
+            }
+        }
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
 t('at most 6 active leases per worker', async () => {
     const w2 = serviceToken('dot2', ['events.agents.work']);
     for (let i = 0; i < 8; i++) await enqueue('bulk', { i }, `bulk-${i}`);
@@ -406,6 +562,124 @@ t('one owner per scope_key: contended, same-batch, freed by submit and by an exp
         const read = await request(h.base, 'GET', `/internal/agent-tasks/${t2.task_id}`, { token: enqueueTok });
         assert.strictEqual(read.body.scope_key, 'openvibe.codes:feat/x');
         assert.strictEqual(read.body.status, 'claimed');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('a claim retried with the same request_id gets the same leased tasks back, not a second set', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const enq = async (n, key) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n }, scope_key: key },
+        })).body;
+        const a = await enq(1, 'OpenVibe.Codes:feat/a');
+        const b = await enq(2, 'OpenVibe.Codes:feat/b');
+        const w = serviceToken('claim-retry', ['events.agents.work']);
+        const first = (await call(w, 'claim_tasks', { limit: 1, request_id: 'pull-1' })).structuredContent.tasks;
+        assert.deepStrictEqual(first.map((x) => x.task_id), [a.task_id]);
+        // The answer was lost; the worker retries the same call.
+        const retry = (await call(w, 'claim_tasks', { limit: 1, request_id: 'pull-1' })).structuredContent.tasks;
+        assert.deepStrictEqual(retry.map((x) => x.task_id), [a.task_id], 'the retry hands out nothing new');
+        assert.notStrictEqual(retry[0].claim_token, first[0].claim_token, 'the token is rotated');
+        assert.strictEqual(retry[0].scope_key, 'openvibe.codes:feat/a');
+        assert.strictEqual(toolErr(await call(w, 'get_task', { claim_token: first[0].claim_token })), 'claim_not_found');
+        assert.strictEqual((await call(w, 'get_task', { claim_token: retry[0].claim_token })).structuredContent.task_id, a.task_id);
+        const readB = await request(h.base, 'GET', `/internal/agent-tasks/${b.task_id}`, { token: enqueueTok });
+        assert.strictEqual(readB.body.status, 'queued', 'feat/b was not leased behind the worker\'s back');
+        // The claim's request_id is not a progress or submit receipt.
+        assert.strictEqual(toolErr(await call(w, 'report_progress', { claim_token: retry[0].claim_token, request_id: 'pull-1' })), 'request_conflict');
+        // A new request_id is a new pull.
+        const next = (await call(w, 'claim_tasks', { limit: 1, request_id: 'pull-2' })).structuredContent.tasks;
+        assert.deepStrictEqual(next.map((x) => x.task_id), [b.task_id]);
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('a claim\'s request_id is a string: other types are refused, never coerced into one replay key', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const enq = async (n) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n } },
+        })).body;
+        const a = await enq(1);
+        const w = serviceToken('claim-types', ['events.agents.work']);
+        const first = (await call(w, 'claim_tasks', { limit: 1, request_id: 'pull-1' })).structuredContent.tasks;
+        assert.deepStrictEqual(first.map((x) => x.task_id), [a.task_id]);
+        await enq(2);
+        // Two different ids that coerce to the same text ('[object Object]'), and other non-strings.
+        for (const bad of [{}, { n: 2 }, ['pull-1'], 7, true]) {
+            assert.strictEqual(toolErr(await call(w, 'claim_tasks', { limit: 1, request_id: bad })), 'invalid_params', JSON.stringify(bad));
+        }
+        assert.strictEqual((await call(w, 'get_task', { claim_token: first[0].claim_token })).structuredContent.task_id, a.task_id,
+            'a refused claim rotated nothing');
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('a late claim replay hands back only what that claim leased: a task re-claimed since keeps its newer token', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const enq = async (n) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n } },
+        })).body;
+        const w = serviceToken('late-replay', ['events.agents.work']);
+        for (const [label, first, later] of [
+            ['request_id', { limit: 1, request_id: 'pull-1' }, { limit: 1, request_id: 'pull-2' }],
+            ['batch_id', { limit: 1, batch_id: 'batch-1' }, { limit: 1, batch_id: 'batch-2' }],
+        ]) {
+            const a = await enq(label);
+            const one = (await call(w, 'claim_tasks', first)).structuredContent.tasks;
+            assert.deepStrictEqual(one.map((x) => x.task_id), [a.task_id], label);
+            h.clock.advance(601_000);   // the lease runs out; the same worker claims the task again in a new pull
+            const two = (await call(w, 'claim_tasks', later)).structuredContent.tasks;
+            assert.deepStrictEqual(two.map((x) => x.task_id), [a.task_id], label);
+            // The first pull's answer arrives late, or is retried late: that claim's lease is gone.
+            const late = (await call(w, 'claim_tasks', first)).structuredContent.tasks;
+            assert.deepStrictEqual(late, [], `${label}: the late replay hands back nothing it no longer holds`);
+            const got = await call(w, 'get_task', { claim_token: two[0].claim_token });
+            assert.notStrictEqual(got.isError, true, `${label}: the newer claim's token still works: ${JSON.stringify(got.structuredContent)}`);
+            // The newer pull still replays its own claim.
+            const again = (await call(w, 'claim_tasks', later)).structuredContent.tasks;
+            assert.deepStrictEqual(again.map((x) => x.task_id), [a.task_id], `${label}: the newer claim replays`);
+            const done = await call(w, 'submit_result', {
+                claim_token: again[0].claim_token, revision: 1, outcome: 'completed', body: 'ok',
+                evidence: { model: 'm', effort: 'e', run_ref: label },
+            });
+            assert.notStrictEqual(done.isError, true, JSON.stringify(done.structuredContent));
+        }
+    } finally {
+        await h.stop();
+        h = saved;
+    }
+});
+
+t('a claim\'s batch_id is a string: other types are refused, never coerced into one replay key', async () => {
+    const saved = h;
+    h = await boot();
+    try {
+        const enq = async (n) => (await request(h.base, 'POST', '/internal/agent-tasks', {
+            token: enqueueTok, body: { kind: 'fix', payload: { n } },
+        })).body;
+        const a = await enq(1);
+        const w = serviceToken('batch-types', ['events.agents.work']);
+        const first = (await call(w, 'claim_tasks', { limit: 1, batch_id: 'batch-1' })).structuredContent.tasks;
+        assert.deepStrictEqual(first.map((x) => x.task_id), [a.task_id]);
+        await enq(2);
+        // {} and {"n":2} both coerced to '[object Object]', so a new pull replayed the last one and killed its token.
+        for (const bad of [{}, { n: 2 }, ['batch-1'], 7, true]) {
+            assert.strictEqual(toolErr(await call(w, 'claim_tasks', { limit: 1, batch_id: bad })), 'invalid_params', JSON.stringify(bad));
+        }
+        assert.strictEqual((await call(w, 'get_task', { claim_token: first[0].claim_token })).structuredContent.task_id, a.task_id,
+            'a refused claim rotated nothing');
     } finally {
         await h.stop();
         h = saved;

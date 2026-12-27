@@ -52,6 +52,11 @@ t('published events show as counts by service, public types and the latest publi
 
     const { renderHome } = require('../server/home');
     const page = renderHome({ siteUrl: 'https://openvibe.events', apiUrl: 'https://openvibe.events', stats });
+    assert.strictEqual(stats.deliveredApproximate, false);
+    const exactPage = renderHome({ siteUrl: 'https://openvibe.events', apiUrl: 'https://openvibe.events', stats: { ...stats, delivered: 1 } });
+    const approxPage = renderHome({ siteUrl: 'https://openvibe.events', apiUrl: 'https://openvibe.events', stats: { ...stats, delivered: 10000, deliveredApproximate: true } });
+    assert.match(exactPage, /<span>deliveries made in the last 30 days<\/span>/);
+    assert.match(approxPage, /<span>approximate deliveries made in the last 30 days<\/span>/);
     const events = section(page, 'events-h');
     assert.match(fold(page, 'who'), /<a href="https:\/\/openvibe\.live">OpenVibe\.Live<\/a>/);
     assert.match(events, /A channel went live on OpenVibe\.Live/);
@@ -103,7 +108,7 @@ t('a stalled store resolves to no stats within the 1.5 s bound, so the page fall
     const pending = () => new Promise(() => {});
     const stalled = {
         db: { prepare: () => ({ get: pending, all: pending }) },
-        deliveryCounts: pending,
+        deliveryCountSnapshot: pending,
     };
     const started = Date.now();
     const stats = await createHomeStats({ store: stalled, log: { warn() {} } }).read();
