@@ -106,19 +106,29 @@ async function start({
         })
         : null;
 
-    const prune = async () => {
+    // A slow preceding tick cannot spawn a second receipt sweep in this process.
+    // On stop abort the batch pause/next step, not an already executing statement.
+    const pruneAbort = new AbortController();
+    let activePrune = null;
+    const runPrune = async () => {
         try {
             // Tiers (ADR-042 decision 8): hot events past EVENTS_RETENTION_DAYS move to the replay tier, which keeps them
             // for EVENTS_REPLAY_RETENTION_DAYS (0: no replay tier, deleted as before).
             const r = await store.prune({
                 retentionDays: config.retentionDays, replayRetentionDays: config.replayRetentionDays,
-                receiptRetentionDays: config.receiptRetentionDays, sandboxRetentionDays: config.apps.sandboxRetentionDays,
+                receiptRetentionDays: config.receiptRetentionDays, consumerReceiptRetentionDays: config.consumerReceiptRetentionDays,
+                sandboxRetentionDays: config.apps.sandboxRetentionDays, signal: pruneAbort.signal,
                 bulk: config.bulkRetention,
             });
             if (r.events || r.replay || r.receipts) log.log(`[retention] pruned ${r.events} hot events (${r.archived} moved to replay, ${r.bulk || 0} bulk events gone after ${config.bulkRetention.days} days), ${r.replay} replay events, ${r.receipts} receipts`);
         } catch (err) {
             log.error(`[retention] prune failed: ${err.message}`);
         }
+    };
+    const prune = () => {
+        if (pruneAbort.signal.aborted) return Promise.resolve();
+        if (!activePrune) activePrune = runPrune().finally(() => { activePrune = null; });
+        return activePrune;
     };
     const pruneTimer = setInterval(prune, config.pruneIntervalMs);
     pruneTimer.unref?.();
@@ -168,6 +178,8 @@ async function start({
     async function close() {
         if (accountSubscription) accountSubscription.stop();
         clearInterval(pruneTimer);
+        pruneAbort.abort();
+        await activePrune;
         await firstPrune;
         if (usageTimer) clearInterval(usageTimer);
         await billing.stop();

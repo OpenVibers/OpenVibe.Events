@@ -7,6 +7,7 @@
  */
 
 const contracts = require('openvibe-contracts');
+const { DEFAULT_PUBLISH_DAYS, MIN_CONSUMER_DAYS, receiptDays } = require('./receipt-retention');
 
 const int = (v, d) => {
     const n = parseInt(v, 10);
@@ -264,7 +265,14 @@ function load(env = process.env) {
         // retention.replay (ADR-042 decision 8): days an event stays readable in events_archive after it leaves the
         // hot store, counted from receipt like retentionDays. 0: no replay tier (pruned events are deleted, as before).
         replayRetentionDays: Math.max(0, int(env.EVENTS_REPLAY_RETENTION_DAYS, 365)),
-        receiptRetentionDays: int(env.EVENTS_RECEIPT_RETENTION_DAYS, 90),
+        // Keep the established publish setting. Consumer receipts have their own, longer replay-aware floor.
+        receiptRetentionDays: int(env.EVENTS_RECEIPT_RETENTION_DAYS, DEFAULT_PUBLISH_DAYS),
+        consumerReceiptRetentionDays: receiptDays({
+            retentionDays: int(env.EVENTS_RETENTION_DAYS, 30),
+            replayRetentionDays: Math.max(0, int(env.EVENTS_REPLAY_RETENTION_DAYS, 365)),
+            receiptRetentionDays: int(env.EVENTS_RECEIPT_RETENTION_DAYS, DEFAULT_PUBLISH_DAYS),
+            consumerReceiptRetentionDays: int(env.EVENTS_CONSUMER_RECEIPT_RETENTION_DAYS, MIN_CONSUMER_DAYS),
+        }).consumer,
         // Bulk events (2026-11-17): projections a service rebuilds from its own data (search index documents, feed items,
         // market observations) live EVENTS_BULK_RETENTION_DAYS and are never moved to the replay tier. At about 170,000
         // a day they were three quarters of the store, and a year of replay at that rate would be about 80 GB on a 96 GB
