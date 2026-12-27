@@ -13,6 +13,7 @@
  * last answer (null before the first), so the page leaves the sections out instead of failing.
  */
 const DAY_MS = 24 * 60 * 60 * 1000;
+const { eventCount, eventTypes } = require('./health-sums');
 
 function createHomeStats({ store, now = () => Date.now(), ttlMs = 5 * 60 * 1000, waitMs = 1500, log = console } = {}) {
     let cached = null;
@@ -24,12 +25,11 @@ function createHomeStats({ store, now = () => Date.now(), ttlMs = 5 * 60 * 1000,
         const t = now();
         const day = t - DAY_MS;
         const week = t - 7 * DAY_MS;
-        // The week in one pass, by type and visibility (1.4 s on 1.1M events, 2026-11-02): the services, the number of
-        // types and the public list all come from it. Three reads did the same, and COUNT(DISTINCT event_type) alone
-        // took 7 s, past the query timeout, so the home waited 1.5 s on every request and showed no figures.
+        // The kept hourly counts and one exact cutoff hour supply all names/counts.
+        // A failed read still keeps the last good snapshot; it never becomes a fake zero.
         const [dayRow, byType, subs, snapshot] = await Promise.all([
-            db.prepare('SELECT COUNT(*) AS n FROM events WHERE received_at > ?').get(day),
-            db.prepare('SELECT event_type, visibility, COUNT(*) AS n, MAX(received_at) AS last FROM events WHERE received_at > ? GROUP BY 1, 2').all(week),
+            eventCount(db, day),
+            eventTypes(db, week),
             db.prepare('SELECT COUNT(*) AS n, COUNT(DISTINCT consumer) AS c FROM subscriptions WHERE enabled = 1').get(),
             store.deliveryCountSnapshot(),
         ]);
