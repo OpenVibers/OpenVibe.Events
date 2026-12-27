@@ -19,6 +19,7 @@ const cursor = require('./cursor');
 const archive = require('./archive');
 const { carrierClass, orderingKey } = require('./fabric/policy');
 const { createUsage, deliveryCode } = require('./usage');
+const { pruneReceipts, DEFAULT_PUBLISH_DAYS, MIN_CONSUMER_DAYS } = require('./receipt-retention');
 
 const PRIORITY_RANK = { critical: 0, important: 1, low: 2 };
 const RANK_PRIORITY = ['critical', 'important', 'low'];
@@ -1001,10 +1002,11 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
      * the service passes EVENTS_REPLAY_RETENTION_DAYS) there is no replay tier: old events are deleted as before and
      * the replay tier is emptied, so nothing is kept without a rule that prunes it. Rows an operator restored stay
      * until their hold_until either way. Sandbox events never enter replay: they are deleted older than
-     * sandboxRetentionDays (or retentionDays, if shorter). Old publish receipts go as before.
+     * sandboxRetentionDays (or retentionDays, if shorter). Receipts use separate replay-aware retention windows and bounded commits.
      */
-    async function prune({ retentionDays = 30, replayRetentionDays = 0, receiptRetentionDays = 90, sandboxRetentionDays = retentionDays,
-        bulk = null, now = clock.now(), batchSize = 500, maxBatches = 200 } = {}) {
+    async function prune({ retentionDays = 30, replayRetentionDays = 0, receiptRetentionDays = DEFAULT_PUBLISH_DAYS,
+        consumerReceiptRetentionDays = MIN_CONSUMER_DAYS, sandboxRetentionDays = retentionDays,
+        bulk = null, now = clock.now(), batchSize = 500, maxBatches = 200, signal } = {}) {
         const hotCutoff = now - retentionDays * DAY_MS;
         let events = 0;
         let archived = 0;
@@ -1046,8 +1048,9 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
             }
             replay = (await db.prepare('DELETE FROM events_archive WHERE hold_until IS NULL OR hold_until < ?').run(now)).changes;
         }
-        const receipts = (await db.prepare('DELETE FROM idempotency_receipts WHERE processed_at < ?')
-            .run(now - Math.max(receiptRetentionDays, retentionDays) * DAY_MS)).changes;
+        const receipts = await pruneReceipts(db, {
+            now, signal, retentionDays, replayRetentionDays, receiptRetentionDays, consumerReceiptRetentionDays,
+        });
         // Placement history past the retention goes too, except each (carrier class, key)'s latest decision: it is still
         // the one in force and explains deliveries made under it.
         const placements = (await db.prepare(`DELETE FROM delivery_placements p WHERE p.decided_at < ? AND EXISTS (
