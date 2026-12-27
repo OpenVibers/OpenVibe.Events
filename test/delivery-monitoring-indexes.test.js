@@ -99,21 +99,15 @@ async function seedEvents(db, first, last) {
             const nodes = [];
             const visit = x => { if (!x || typeof x !== 'object') return; if (x['Node Type']) nodes.push(x); for (const v of Object.values(x)) visit(v); };
             visit(plan);
-            const scans = nodes.filter(x => ['deliveries', 'delivery_health_hour', 'delivery_health_edge'].includes(x['Relation Name']));
+            const scans = nodes.filter(x => x['Relation Name'] === 'deliveries');
             assert.ok(scans.length, JSON.stringify(plan));
-            if (query.sql.includes('delivery_health_hour')) {
-                assert.ok(scans.every(x => x['Relation Name'] !== 'deliveries'), 'health never reads raw deliveries');
-                assert.ok(scans.some(x => x['Relation Name'] === 'delivery_health_hour'), JSON.stringify(scans));
-            } else {
-                assert.ok(scans.some(x => x['Relation Name'] === 'deliveries'), JSON.stringify(scans));
-                assert.ok(scans.every(x => x['Node Type'] !== 'Seq Scan'), JSON.stringify(scans));
-            }
-            console.log('delivery monitoring plan:', scans.map(x => `${x['Node Type']} ${x['Relation Name']} ${x['Index Name'] || ''}`).join(', '));
+            assert.ok(scans.every(x => x['Node Type'] !== 'Seq Scan'), JSON.stringify(scans));
+            console.log('delivery monitoring plan:', scans.map(x => `${x['Node Type']} ${x['Index Name'] || ''}`).join(', '));
         }
         const { createMetrics } = require('../server/metrics');
         const metrics = await createMetrics({ store }).registry.metricsAsync();
         assert.match(metrics, /events_deliveries_approximate\{status="delivered"\} 1\n/);
         assert.ok(metrics.includes(`events_deliveries{status="delivered"} ${large.counts.delivered}\n`));
-        console.log('delivery monitoring indexes: small exact, large labeled estimate, counts avoid sequential delivery scans; health uses kept sums');
+        console.log('delivery monitoring indexes: small exact, large labeled estimate, both plans avoid sequential delivery scans');
     } finally { if (owner && owner !== fixture.db) await owner.close(); await fixture.close(); }
 })().catch(err => { console.error(err); process.exit(1); });

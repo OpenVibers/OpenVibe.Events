@@ -117,14 +117,10 @@ t('a stalled store resolves to no stats within the 1.5 s bound, so the page fall
     assert.ok(elapsed >= 1400 && elapsed < 2500, `resolved in ${elapsed} ms`);
 });
 
-t('the week uses kept hours and the exact cutoff edge, not a raw event scan', async () => {
+t('the week is read in one pass: no COUNT(DISTINCT event_type), which took 7 s on production (past the query timeout)', async () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'server', 'home-stats.js'), 'utf8').replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '');
     assert.ok(!/COUNT\(DISTINCT event_type\)/i.test(src), 'no distinct count over the week');
-    assert.match(src, /eventTypes\(db, week\)/);
-    const sums = require('fs').readFileSync(require('path').join(__dirname, '..', 'server', 'health-sums.js'), 'utf8');
-    assert.match(sums, /FROM event_health_hour WHERE hour_start >= \?/);
-    assert.match(sums, /FROM event_health_edge WHERE received_at > \? AND received_at < \?/);
-    assert.ok(!/FROM events\b/i.test(sums), 'no raw event period scan');
+    assert.strictEqual((src.match(/FROM events WHERE received_at > \? (GROUP|AND)/g) || []).length, 1, 'one grouped read of the week');
 });
 
 t('stop', async () => { await h.stop(); });
