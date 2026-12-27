@@ -140,9 +140,11 @@ function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLo
         service: 'events', release: release.release, checks,
         details: async (body) => {
             const dbOk = body.checks.db.status === 'ok';
+            const snapshot = dbOk ? await store.deliveryCountSnapshot() : null;
             return {
                 latest_seq: dbOk ? await store.lastSeq() : null,
-                deliveries: dbOk ? await store.deliveryCounts() : null,
+                deliveries: snapshot?.counts ?? null,
+                deliveries_approximate: snapshot ? (snapshot.deliveredApproximate ? ['delivered'] : []) : null,
                 worker: { enabled: config.worker.enabled, ...worker.stats() },
                 realtime_connections: realtime.count(),
             };

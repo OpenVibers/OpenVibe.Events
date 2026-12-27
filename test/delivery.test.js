@@ -200,6 +200,8 @@ t('retries with backoff (injectable clock), then DLQ after 8 attempts, then repl
     const dlq = await request(h.base, 'GET', `/api/v1/deliveries?status=dead&subscription_id=${sub.id}`, { token: admin });
     assert.strictEqual(dlq.status, 200);
     assert.strictEqual(dlq.body.deliveries.length, 1);
+    assert.strictEqual(dlq.headers.get('x-openvibe-approximate-counts'), null, 'small exact counts are not advertised as estimates');
+    assert.deepStrictEqual(Object.keys(dlq.body.counts).sort(), ['dead', 'delivered', 'failed', 'pending']);
     assert.strictEqual(dlq.body.deliveries[0].event_id, env.event_id);
     const denied = await request(h.base, 'GET', '/api/v1/deliveries?status=dead', { token: media });
     assert.strictEqual(denied.status, 403);
@@ -288,7 +290,8 @@ t('backpressure: one in flight per subscription, <= maxInflight (20) overall', a
         // Both peaks include all 75 deliveries, not just the blocked first wave.
         assert.strictEqual(peak, 20, `peak in flight ${peak}`);
         assert.strictEqual(perSubPeak, 1, 'never two in flight for one subscription, across every batch');
-        assert.strictEqual((await bp.store.deliveryCounts({ fresh: true })).delivered, 75);
+        // The status gauge estimates delivered; assert the exact fixture row count for this completion proof.
+        assert.strictEqual(Number((await bp.db.prepare("SELECT COUNT(*) AS n FROM deliveries WHERE status = 'delivered'").get()).n), 75);
     } finally {
         clearTimeout(gateFailsafe);
         releaseGate();

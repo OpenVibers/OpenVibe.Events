@@ -34,6 +34,7 @@ t('/api/ready: every check reports status, latency and checked_at; worker is req
     assert.deepStrictEqual(r.body.checks.dlq.detail, { depth: 0, threshold: 0 });
     assert.ok('latest_seq' in r.body && 'deliveries' in r.body && 'realtime_connections' in r.body);
     assert.strictEqual(r.body.worker.running, true);
+    assert.deepStrictEqual(r.body.deliveries_approximate, []);
 });
 
 t('deliveries feed the latency histogram and attempt counter; a dead one degrades /api/ready', async () => {
@@ -51,6 +52,8 @@ t('deliveries feed the latency histogram and attempt counter; a dead one degrade
     assert.strictEqual(ready.body.status, 'degraded');
     assert.deepStrictEqual(ready.body.degraded, ['dlq']);
     assert.strictEqual(ready.body.checks.dlq.detail.depth, 1);
+    assert.strictEqual(ready.body.deliveries.delivered, 1);
+    assert.deepStrictEqual(ready.body.deliveries_approximate, []);
     await ok.close(); await bad.close();
 });
 
@@ -70,6 +73,7 @@ t('/metrics: loopback only, templates not ids, Events gauges', async () => {
     assert.ok(/http_requests_total\{method="GET",route="unmatched",status_class="4xx"\} 1/.test(text));
     assert.ok(/events_deliveries\{status="delivered"\} 1\n/.test(text));
     assert.ok(/events_deliveries\{status="dead"\} 1\n/.test(text));
+    assert.ok(/events_deliveries_approximate\{status="delivered"\} 0\n/.test(text), 'one delivered row is counted exactly before ANALYZE');
     assert.ok(/\nevents_dlq_depth 1\n/.test(text));
     assert.ok(/\nevents_latest_seq 1\n/.test(text));
     assert.ok(/\nevents_realtime_connections 0\n/.test(text));
@@ -103,6 +107,7 @@ t('a closed database makes the service unready', async () => {
     assert.strictEqual(r.status, 503);
     assert.ok(r.body.failed.includes('db'));
     assert.strictEqual(r.body.latest_seq, null);
+    assert.strictEqual(r.body.deliveries_approximate, null);
     // close() closes the db again; tolerate it.
     try { await h.close(); } catch { /* already closed */ }
 });
