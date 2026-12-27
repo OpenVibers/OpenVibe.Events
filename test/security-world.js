@@ -133,4 +133,45 @@ async function buildWorld({ env = {} } = {}) {
     };
 }
 
-module.exports = { buildWorld, S, ALL };
+// A realtime stream is read to the end of its replay, never to a time limit: a replay that comes late, or fails and
+// closes the stream, must not pass as read. endOfReplay publishes one public live event after every other (every
+// viewer of live.* may see it); the replay sends rows in seq order, so a stream replayed from before that event has
+// been read whole once its frame has arrived.
+async function endOfReplay(w) {
+    const r = await w.call(w.tok.live, 'POST', '/api/v1/events', envelope('live', { visibility: 'public', payload: { title: 'end-of-replay' } }));
+    if (r.status !== 201 || !r.body.cursor) throw new Error(`end of replay: ${r.status} ${r.text.slice(0, 300)}`);
+    return r.body.cursor;
+}
+
+// GET `p` and read it until the frame of the event at cursor `end` is complete. `reached` is false when the stream
+// ended first (`ended`), or nothing came by the deadline (`error`); a body that is not a stream is read whole.
+async function readReplay(base, p, { headers = {}, end, deadlineMs = 10000 } = {}) {
+    const ac = new AbortController();
+    const deadline = setTimeout(() => ac.abort(), deadlineMs);
+    const frame = `id: ${end}\ndata: `;
+    const out = { status: null, headers: {}, text: '', stream: false, reached: false, ended: false, error: null };
+    try {
+        const res = await fetch(base + p, { headers, signal: ac.signal });
+        out.status = res.status;
+        out.headers = Object.fromEntries(res.headers);
+        out.stream = /text\/event-stream/.test(res.headers.get('content-type') || '');
+        if (!out.stream) out.text = await res.text();
+        else {
+            const dec = new TextDecoder();
+            for await (const chunk of res.body) {
+                out.text += dec.decode(chunk, { stream: true });
+                const at = out.text.indexOf(frame);
+                if (at >= 0 && out.text.indexOf('\n\n', at) >= 0) { out.reached = true; break; }
+            }
+            if (!out.reached) out.ended = true;
+        }
+    } catch (err) {
+        out.error = ac.signal.aborted ? `no end of replay within ${deadlineMs} ms` : err.message;
+    } finally {
+        clearTimeout(deadline);
+        ac.abort();
+    }
+    return out;
+}
+
+module.exports = { buildWorld, endOfReplay, readReplay, S, ALL };

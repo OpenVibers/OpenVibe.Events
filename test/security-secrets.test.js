@@ -10,10 +10,12 @@
 // users (Bearer and cookie), three services (one an operator), a reader and three developer apps; the
 // paths the router stack does not name as routes (the agent/MCP documents, the Markdown twins, the
 // static mount, paths that must not exist) go through it as routes of a small app that hands each
-// request to the real one. Every write route gets malformed JSON from everyone (the common parser
-// refuses it before the route runs) and a body of valid JSON from anonymous, an app and a reader (the
-// route's own check answers that one); every route gets wrong tokens (forged, alg none, expired, wrong
-// audience). No body or header may carry a subscription secret, a planted secret, another caller's
+// request to the real one; every route and those paths are asked with Accept: text/markdown too. A
+// realtime stream is read to the end of its replay, not to the walker's time limit. Every write route
+// gets malformed JSON from everyone (the common parser refuses it before the route runs) and the body it
+// wants from anonymous, an app and a reader (the route's own check answers that one, and the app's own
+// writes succeed); every route gets wrong tokens (forged, alg none, expired, wrong audience) with the
+// same ids and query strings. No body or header may carry a subscription secret, a planted secret, another caller's
 // token or any part of the private key; the shown-once answers (create, rotate) must be no-store; the
 // deliveries sent, the log, and every table but subscriptions must not carry a secret either.
 //   node test/security-secrets.test.js
@@ -21,15 +23,20 @@ const assert = require('assert');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { suite, serviceToken, appToken, userToken, ISSUER, cursorAt, request } = require('./helpers');
+const { suite, serviceToken, appToken, userToken, ISSUER, cursorAt, request, envelope } = require('./helpers');
 const express = require('express');
 const { crawlRoutes } = require('openvibe-sdk/testing');
-const { buildWorld } = require('./security-world');
+const apps = require('../server/apps');
+const { buildWorld, endOfReplay, readReplay } = require('./security-world');
 
 const t = suite('security-secrets');
 let w;
 let people;
 let gets;                // the GET crawls, one report per query
+let markdown;            // the walk of every route asked with Accept: text/markdown
+let end;                 // the cursor of the last event: a replay is read to it
+let params;              // the route parameters: real seeded ids beside nonsense ones
+let queries;             // the query strings every GET is asked with
 const needles = {};
 // What each caller must never see: the planted secrets, and the other callers' own tokens.
 const tokenOf = (who) => String((people[who] && (people[who].token || people[who].cookie)) || '').replace(/^ov_token=/, '');
@@ -47,6 +54,25 @@ const leakLines = (reports) => reports.flatMap((r) => r.cells.filter((c) => c.le
 // sweep, not a pass.
 const unread = (reports) => reports.flatMap((r) => r.cells.filter((c) => c.outcome !== 'answered').map((c) => `${c.identity} ${c.method} ${c.path}: ${c.outcome} (${c.error})`));
 const status = (r, who, method, p) => (r.cells.find((c) => c.identity === who && c.method === method && c.path === p) || {}).status;
+// The walker reads a stream for a quarter of a second and calls what it got "answered": a clean end, or the
+// preamble alone when the replay comes later. A realtime stream stays open (heartbeats), so one that ended is a
+// failed or empty replay; and every stream is asked again as the same caller and read to the end of its replay
+// (the last event of the world), which is what is checked for secrets.
+const headersOf = (identity) => (!identity ? {} : identity.token ? { authorization: `Bearer ${identity.token}` } : identity.cookie ? { cookie: identity.cookie } : {});
+async function streamsRead(reports, identities, secretsOf) {
+    const bad = [];
+    const read = [];
+    for (const c of reports.flatMap((r) => r.cells).filter((x) => x.stream)) {
+        const key = `${c.identity} ${c.method} ${c.path}`;
+        if (!c.stream.bounded) bad.push(`${key}: the stream ended after ${c.stream.bytes} bytes; a realtime stream stays open`);
+        const got = await readReplay(w.base, c.path, { headers: headersOf(identities[c.identity]), end });
+        if (!got.reached) bad.push(`${key}: its replay was not read to the end (${got.error || (got.ended ? 'the stream ended' : got.status)})`);
+        const leaks = carries(`${got.text}\n${JSON.stringify(got.headers)}`, typeof secretsOf === 'function' ? secretsOf(c.identity) : secretsOf);
+        if (leaks.length) bad.push(`${key}: its replay carries ${leaks.join(', ')}`);
+        read.push(c.identity);
+    }
+    return { bad, read };
+}
 // Secrets Events does read from its environment, each planted in the world below as a sentinel the crawl looks for.
 const PLANTED = {
     OV_OAUTH_CLIENT_SECRET: `ovsecret-events-client-${crypto.randomBytes(12).toString('hex')}`,
@@ -107,6 +133,13 @@ t('world', async () => {
     const jwk = crypto.createPrivateKey(w.privateKey).export({ format: 'jwk' });
     for (const f of ['d', 'p', 'q', 'dp', 'dq', 'qi']) needles[`network private key JWK ${f}`] = jwk[f];
     assert.strictEqual(Object.keys(w.secrets).length, 7);
+    // The last event of the world, published after every other: a realtime replay is read to it.
+    end = await endOfReplay(w);
+    const { subs, ev, ids } = w;
+    params = (name) => (name === 'id' ? [subs.live.id, subs.media.id, subs.appA.id, subs.appB.id, ev.public, ev.internal, ev.appA, 'sub_00000000000000000000000000', 'x', '..%2f'] : 'x');
+    const cursor = await cursorAt(w.h, 0);
+    queries = ['', 'topic=*', 'topic=live.*', `topic=app.${ids.keyA}.*`, `topic=app.${ids.keyB}.*,live.*`, 'status=dead', `subscription_id=${subs.appB.id}`, 'limit=1000',
+        `topics=live.*,network.notification.*&last_event_id=${cursor}`, 'debug=1&include=secret', 'format=markdown'];
 });
 
 t('shown once: creation and rotation answer with the secret, never cacheable', async () => {
@@ -115,7 +148,7 @@ t('shown once: creation and rotation answer with the secret, never cacheable', a
 });
 
 t('crawl: no answer, refusal or error carries a secret, a token or the key', async () => {
-    const { subs, ev, ids, tok } = w;
+    const { tok } = w;
     people = {
         anonymous: null,
         userBearer: { token: tok.userX },
@@ -128,11 +161,6 @@ t('crawl: no answer, refusal or error carries a secret, a token or the key', asy
         appA2: { token: tok.appA2 },
         appB: { token: tok.appB },
     };
-    // Real seeded ids beside nonsense ones; any other parameter gets a nonsense value.
-    const params = (name) => (name === 'id' ? [subs.live.id, subs.media.id, subs.appA.id, subs.appB.id, ev.public, ev.internal, ev.appA, 'sub_00000000000000000000000000', 'x', '..%2f'] : 'x');
-    const cursor = await cursorAt(w.h, 0);
-    const queries = ['', 'topic=*', 'topic=live.*', `topic=app.${ids.keyA}.*`, `topic=app.${ids.keyB}.*,live.*`, 'status=dead', `subscription_id=${subs.appB.id}`, 'limit=1000',
-        `topics=live.*,network.notification.*&last_event_id=${cursor}`, 'debug=1&include=secret', 'format=markdown'];
     const opts = { identities: people, secrets: secretsFor, timeoutMs: 15000, writes: false };
     // One walk per query string, the walks side by side (each walker asks one request at a time); the
     // bare one also sends a broken body to every write route, as everyone.
@@ -141,11 +169,18 @@ t('crawl: no answer, refusal or error carries a secret, a token or the key', asy
         crawlRoutes(w.h.app, { ...opts, fixtures: { params, query }, writes: query ? false : broken }),
         crawlRoutes(handTo(w.h.app), { ...opts, fixtures: { query } }),
     ]));
-    // The negotiation: the same pages, asked with Accept: text/markdown.
-    gets.push(await crawlRoutes(handTo(w.h.app), { ...opts, fixtures: { headers: { accept: 'text/markdown' } } }));
+    // The negotiation: every route and the paths the router stack does not name, asked with Accept: text/markdown
+    // (the twin layer answers it in front of the routes, the home page among them).
+    const md = { headers: { accept: 'text/markdown' } };
+    markdown = await Promise.all([crawlRoutes(w.h.app, { ...opts, fixtures: { params, ...md } }), crawlRoutes(handTo(w.h.app), { ...opts, fixtures: md })]);
+    gets.push(...markdown);
     for (const r of gets) r.assert();
     assert.deepStrictEqual(unread(gets), [], 'every request was asked and its answer read');
     assert.deepStrictEqual(leakLines(gets), [], 'secrets in answers');
+    // The realtime streams, each read to the end of its replay.
+    const streams = await streamsRead(gets, people, secretsFor);
+    assert.deepStrictEqual(streams.bad, [], 'every stream was read to the end of its replay, and carries no secret');
+    for (const who of ['anonymous', 'userBearer', 'userCookie', 'live', 'reader']) assert.ok(streams.read.includes(who), `${who}'s stream was read`);
     const cells = gets.reduce((n, r) => n + r.cells.length, 0);
     process.stdout.write(`  ${cells} requests as ${Object.keys(people).length} callers\n`);
     const ok2xx = gets.reduce((n, r) => n + r.cells.filter((c) => c.status >= 200 && c.status < 300).length, 0);
@@ -174,16 +209,25 @@ t('crawl: no answer, refusal or error carries a secret, a token or the key', asy
 t('crawl: a valid body reaches the route, and the route says who may write', async () => {
     const { subs, ids } = w;
     const cursor = await cursorAt(w.h, 0);
-    // The body each write route wants, so a refusal is the route's own check and not the shape of the body.
-    const validBody = (route) => {
+    // The body each write route wants, so a refusal is the route's own check and not the shape of the body. An
+    // event is the caller's own, one it could publish if it were let in: App B's in its project's namespace with
+    // itself as the actor, the reader's (service search) in search.* (each cell a new event id).
+    const appEvent = () => envelope('x', { source: apps.appSource(ids.B), event_type: `app.${ids.keyB}.crawl.made`, actor: { type: 'app', id: ids.B }, subject: { type: 'order', id: '43' }, visibility: 'internal', payload: { title: 'crawl' } });
+    const validBody = (route, who) => {
+        if (route.path === '/api/v1/events') return who === 'reader' ? envelope('search', { event_type: 'search.crawl.made', visibility: 'internal' }) : appEvent();
         if (route.path === '/api/v1/subscriptions') return { topic_pattern: `app.${ids.keyB}.crawl`, endpoint: 'https://hooks-b.example.com/crawl' };
         if (route.path === '/api/v1/checkpoints') return { topic: 'live.*', cursor };
         return {};
     };
     const shaped = (p) => p === '/api/v1/checkpoints' || p.startsWith('/api/v1/subscriptions');
-    // App B has every capability and owns one of the subscriptions; the reader may write a checkpoint.
+    // The routes behind a caller check: whoever may not write there is refused as such (401 or 403), never by the
+    // body's validation, which a caller let past the check would meet. The GitHub ingress (a signature, off here),
+    // the sign-in routes and the account consumer answer for themselves.
+    const guarded = (p, method) => (p.startsWith('/api/v1/') && p !== '/api/v1/in/github') || p.startsWith('/internal/agent-tasks/') || (p === '/mcp/agents/' && method === 'POST');
+    // App B has every capability, publishes in its own namespace and owns one of the subscriptions; the reader
+    // may write a checkpoint.
     const mayWrite = (who, p, method) => {
-        if (who === 'appB') return p === '/api/v1/checkpoints' || (p === '/api/v1/subscriptions' ? method === 'POST' : p.startsWith('/api/v1/subscriptions/') && p.includes(subs.appB.id));
+        if (who === 'appB') return p === '/api/v1/events' || p === '/api/v1/checkpoints' || (p === '/api/v1/subscriptions' ? method === 'POST' : p.startsWith('/api/v1/subscriptions/') && p.includes(subs.appB.id));
         return who === 'reader' && p === '/api/v1/checkpoints';
     };
     const callers = { anonymous: null, appB: people.appB, reader: people.reader };
@@ -193,10 +237,14 @@ t('crawl: a valid body reaches the route, and the route says who may write', asy
     assert.deepStrictEqual(unread([r]), [], 'every request was asked and its answer read');
     for (const c of r.cells.filter((x) => !['GET', 'HEAD', 'OPTIONS'].includes(x.method))) {
         const key = `${c.identity} ${c.method} ${c.path}`;
-        if (mayWrite(c.identity, c.path, c.method)) assert.ok(c.status < 400, `${key} is ${c.identity}'s to write (${c.status})`);
+        if (mayWrite(c.identity, c.path, c.method)) assert.ok(c.status >= 200 && c.status < 300, `${key} is ${c.identity}'s to write (${c.status})`);
         else if (shaped(c.path)) assert.ok([401, 403, 404].includes(c.status), `${key} was refused by the route's own check (${c.status}), not by the shape of the body`);
+        else if (guarded(c.path, c.method)) assert.ok([401, 403].includes(c.status), `${key} was refused as a caller who may not write (${c.status}), not by the body`);
         else assert.ok(c.status >= 400, `${key} was refused (${c.status})`);
     }
+    assert.strictEqual(status(r, 'appB', 'POST', '/api/v1/events'), 201, 'App B publishes in its own namespace');
+    assert.strictEqual(status(r, 'anonymous', 'POST', '/api/v1/events'), 401, 'anonymous publishes nothing');
+    assert.strictEqual(status(r, 'reader', 'POST', '/api/v1/events'), 403, 'a reader publishes nothing');
     assert.deepStrictEqual(leakLines([r]), [], 'secrets in answers');
 });
 
@@ -214,14 +262,21 @@ t('crawl: wrong tokens open nothing', async () => {
         userAsService: userToken({ aud: ['openvibe.events'] }),
         garbage: 'x.y.z',
     };
-    const params = (name) => (name === 'id' ? [w.subs.live.id, w.ev.internal, 'x'] : 'x');
-    const r = await crawlRoutes(w.h.app, { identities: wrong, secrets: needles, timeoutMs: 15000, fixtures: { params }, writes: false });
-    r.assert();
-    assert.deepStrictEqual(unread([r]), [], 'every wrong-token request was asked and its answer read');
+    // The same ids and query strings as the signed-in crawl, one walk per query side by side: a view a query
+    // opens (?status=dead, ?subscription_id=) is a route a wrong token must not open either.
+    const reports = await Promise.all(queries.map((query) => crawlRoutes(w.h.app, { identities: wrong, secrets: needles, timeoutMs: 15000, fixtures: { params, query }, writes: false })));
+    for (const r of reports) r.assert();
+    assert.deepStrictEqual(unread(reports), [], 'every wrong-token request was asked and its answer read');
+    const cells = reports.flatMap((r) => r.cells);
     // /api/v1/openapi.json is the one public redirect (308): a token neither opens nor closes it.
-    const opened = r.cells.filter((c) => c.path.startsWith('/api/v1/') && c.path !== '/api/v1/openapi.json' && c.status < 400).map((c) => `${c.identity} ${c.method} ${c.path} -> ${c.status}`);
+    const opened = cells.filter((c) => c.path.startsWith('/api/v1/') && !c.path.startsWith('/api/v1/openapi.json') && c.status < 400).map((c) => `${c.identity} ${c.method} ${c.path} -> ${c.status}`);
     assert.deepStrictEqual(opened, [], 'wrong tokens open nothing');
-    assert.deepStrictEqual(leakLines([r]), [], 'secrets in answers');
+    for (const p of ['/api/v1/deliveries?status=dead', `/api/v1/deliveries?subscription_id=${w.subs.appB.id}`, `/api/v1/subscriptions/${w.subs.appB.id}?limit=1000`, `/api/v1/events/${w.ev.internal}?topic=*`]) {
+        assert.strictEqual(cells.filter((c) => c.method === 'GET' && c.path === p).length, Object.keys(wrong).length, `every wrong token asked ${p}`);
+    }
+    assert.deepStrictEqual(leakLines(reports), [], 'secrets in answers');
+    const streams = await streamsRead(reports, Object.fromEntries(Object.entries(wrong).map(([k, v]) => [k, { token: v }])), needles);
+    assert.deepStrictEqual(streams.bad, [], 'a stream a wrong token opens is read to the end of its replay, and carries no secret');
 });
 
 t('wired right: the paths the router stack does not name are served, and walked', async () => {
@@ -238,8 +293,15 @@ t('wired right: the paths the router stack does not name are served, and walked'
         assert.strictEqual(r.status, 200, `${p} is served`);
         assert.match(r.headers.get('content-type') || '', /text\/markdown/, `${p} is a Markdown twin`);
     }
-    const md = await request(w.base, 'GET', '/', { headers: { accept: 'text/markdown' } });
-    assert.match(md.headers.get('content-type') || '', /text\/markdown/, 'Accept: text/markdown answers the Markdown twin');
+    // The home page with Accept: text/markdown is the Markdown twin for every caller, signed in or not, and the
+    // walk asked it as every one of them (and checked what it answered).
+    for (const [who, id] of Object.entries(people)) {
+        const md = await request(w.base, 'GET', '/', { headers: { accept: 'text/markdown', ...headersOf(id) } });
+        assert.strictEqual(md.status, 200, `/ answers ${who}`);
+        assert.match(md.headers.get('content-type') || '', /text\/markdown/, `Accept: text/markdown answers ${who} the Markdown twin`);
+    }
+    const home = markdown[0].cells.filter((c) => c.method === 'GET' && c.path === '/');
+    assert.deepStrictEqual(home.map((c) => `${c.identity} ${c.status}`), Object.keys(people).map((who) => `${who} 200`), 'the Markdown walk asked / as every caller');
     // The hand-over keeps the answer: every named path answered 200 through the walk, as every caller.
     const named = gets[1].cells.filter((c) => NAMED_PATHS.includes(c.path));
     assert.strictEqual(named.length, NAMED_PATHS.length * Object.keys(people).length);

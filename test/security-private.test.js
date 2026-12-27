@@ -16,7 +16,7 @@
 //   node test/security-private.test.js
 const assert = require('assert');
 const { suite, appToken, request, cursorAt } = require('./helpers');
-const { buildWorld } = require('./security-world');
+const { buildWorld, endOfReplay, readReplay } = require('./security-world');
 
 const t = suite('security-private');
 let w;
@@ -56,16 +56,11 @@ t('pull reads: each caller gets exactly its scope, by every topic pattern and ev
 t('realtime: visibility by viewer, replayed from the start, app events never streamed', async () => {
     const { tok, ids } = w;
     const topics = encodeURIComponent('live.*,network.notification.*,app.*');
-    // The stream replayed from the start, read for 400 ms and then cut.
-    const open = async (headers = {}, extra = '') => {
-        const ac = new AbortController();
-        const res = await fetch(`${w.base}/realtime/stream?topics=${topics}&last_event_id=${await cursorAt(w.h, 0)}${extra}`, { headers, signal: ac.signal });
-        const stop = setTimeout(() => ac.abort(), 400);
-        let text = '';
-        try { for await (const chunk of res.body) text += Buffer.from(chunk).toString('utf8'); } catch { /* cut */ }
-        clearTimeout(stop);
-        return { status: res.status, text };
-    };
+    // The stream replayed from the start and read to the end of its replay (an event published after every
+    // other), not to a time limit: what a late replay sends is read too, and a stream that never gets there fails.
+    const end = await endOfReplay(w);
+    const from = await cursorAt(w.h, 0);
+    const open = async (headers = {}, extra = '') => readReplay(w.base, `/realtime/stream?topics=${topics}&last_event_id=${from}${extra}`, { headers, end });
     const cases = [
         ['anonymous', {}, '', ['public']],
         ['x by ticket', {}, `&ticket=${w.realtimeTicket({ subjectId: ids.x })}`, ['public', 'subjectX']],
@@ -77,6 +72,7 @@ t('realtime: visibility by viewer, replayed from the start, app events never str
     for (const [who, headers, extra, want] of cases) {
         const r = await open(headers, extra);
         if (r.status !== 200) { bad.push(`${who}: ${r.status}`); continue; }
+        if (!r.reached) { bad.push(`${who}: the replay was not read to its end (${r.error || 'the stream ended'})`); continue; }
         const got = seenIn(r.text);
         if (JSON.stringify(got) !== JSON.stringify(want)) bad.push(`${who}: sees ${got.join(',') || 'nothing'}; may see ${want.join(',')}`);
     }
@@ -89,6 +85,8 @@ t('realtime: visibility by viewer, replayed from the start, app events never str
         ['sandbox app carrying events.event.read', appToken({ appId: ids.A, projectId: ids.PA, env: 'sandbox', cap: ['events.event.read'] })],
     ]) {
         const r = await open({ authorization: `Bearer ${token}` });
+        if (r.status === null) bad.push(`${who}: no answer (${r.error})`);
+        if (r.stream && !r.reached) bad.push(`${who}: the replay was not read to its end (${r.error || 'the stream ended'})`);
         const got = seenIn(r.text);
         if (got.some((k) => k !== 'public')) bad.push(`${who}: ${r.status}, sees ${got.join(',')}`);
     }
