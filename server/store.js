@@ -949,41 +949,7 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
      */
     async function failingServiceSubscriptions({ windowMs = DAY_MS, limit = 100 } = {}) {
         const cutoff = clock.now() - windowMs;
-        // The newest delivery's creation time (not sequence alone) establishes a nonempty recent window.
-        // Stop each per-subscription probe at its first witness; any non-4xx recent row, even one with
-        // no status, disqualifies the subscription, and an older 4xx is still required.
-        const rows = await db.prepare(`
-            SELECT s.id, s.consumer AS owner, l.last_status
-              FROM subscriptions s
-              JOIN LATERAL (
-                  SELECT d.last_status, d.created_at
-                    FROM deliveries d
-                   WHERE d.subscription_id = s.id
-                   ORDER BY d.created_at DESC, d.seq DESC, d.event_id DESC
-                   LIMIT 1
-              ) l ON true
-              LEFT JOIN LATERAL (
-                  SELECT 1 AS found
-                    FROM deliveries d
-                   WHERE d.subscription_id = s.id AND d.created_at >= ?
-                     AND COALESCE(d.last_status, 0) NOT BETWEEN 400 AND 499
-                   ORDER BY d.created_at DESC
-                   LIMIT 1
-              ) other ON true
-              JOIN LATERAL (
-                  SELECT 1 AS found
-                    FROM deliveries old
-                   WHERE old.subscription_id = s.id AND old.created_at < ?
-                     AND old.last_status BETWEEN 400 AND 499
-                   ORDER BY old.created_at DESC
-                   LIMIT 1
-              ) prior ON true
-             WHERE s.project_id IS NULL AND s.consumer NOT LIKE 'app:%'
-               AND l.created_at >= ? AND l.last_status BETWEEN 400 AND 499
-               AND other.found IS NULL
-             ORDER BY s.id
-             LIMIT ?`).all(cutoff, cutoff, cutoff, limit);
-        return rows.map((row) => ({ id: String(row.id), owner: String(row.owner), last_status: row.last_status == null ? null : Number(row.last_status) }));
+        return require('./health-sums').failingSubscriptions(db, cutoff, limit);
     }
 
     // ── Checkpoints ──────────────────────────────────────────
