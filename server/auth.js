@@ -83,8 +83,8 @@ const TICKET_JTI_RE = /^rtk_[0-9a-f]{24}$/;
  * A realtime ticket (identity.realtime-ticket-claims@1). Returns { ok: true, claims } or
  * { ok: false, code, reason }. Checks the signature (against `keys`, [{ kid, key }]: the one the ticket's kid
  * names, else each), iss (<issuer>/realtime), aud (openvibe.events), typ and purpose (realtime), sub (a usr_
- * subject), jti, expiry and a lifetime of at most 300 s. Single use is the caller's (createAuth keeps the jtis it
- * accepted). Events is the one service that accepts these, so the check stays here rather than in the SDK.
+ * subject), jti, expiry and a lifetime of at most 300 s. Single use is the caller's (createAuth records the jtis it
+ * accepted in spent_tickets). Events is the one service that accepts these, so the check stays here rather than in the SDK.
  */
 function verifyRealtimeTicket(token, { keys = [], issuer, now = Date.now() }) {
     const bad = (reason) => ({ ok: false, code: 'ticket.invalid', reason });
@@ -148,10 +148,12 @@ function serviceSlug(sub) {
 }
 
 function createAuth({ config, keys, store = null }) {
-    // Realtime tickets are single use: the jtis accepted while they are still valid (in memory; a
-    // restart forgets them, and a ticket lives two minutes at most anyway).
+    // Realtime tickets are single use: the jtis accepted while they are still valid. With a store they are kept in
+    // the database (spent_tickets), so a restart or a second process never accepts one again; only a store-less auth
+    // (a unit under test) keeps them in memory.
     const usedTickets = new Map();   // jti -> exp (ms)
-    function spendTicket(jti, expSec, now = Date.now()) {
+    async function spendTicket(jti, expSec, now = Date.now()) {
+        if (store) return await store.spendTicket(jti, expSec * 1000, now);
         if (usedTickets.size > 5000) for (const [k, exp] of usedTickets) if (exp <= now) usedTickets.delete(k);
         if (usedTickets.has(jti)) return false;
         usedTickets.set(jti, expSec * 1000);
@@ -258,7 +260,12 @@ function createAuth({ config, keys, store = null }) {
             try { ticketKeys = await keys.keysFor(headerKid(ticket)); } catch { ticketKeys = []; }
             const r = verifyRealtimeTicket(ticket, { keys: ticketKeys, issuer: config.issuer });
             if (!r.ok) return { error: { status: r.code === 'token.unavailable' ? 503 : 401, code: r.code, detail: r.reason } };
-            if (!spendTicket(r.claims.jti, r.claims.exp)) return { error: { status: 401, code: 'ticket.used', detail: 'a ticket opens one stream; ask Network for a new one' } };
+            // Fail closed: a ticket whose spending cannot be recorded opens nothing.
+            let fresh = false;
+            try { fresh = await spendTicket(r.claims.jti, r.claims.exp); } catch {
+                return { error: { status: 503, code: 'token.unavailable', detail: 'the ticket could not be checked; try again' } };
+            }
+            if (!fresh) return { error: { status: 401, code: 'ticket.used', detail: 'a ticket opens one stream; ask Network for a new one' } };
             return { kind: 'user', subjectId: r.claims.sub, sub: r.claims.sub, via: 'ticket' };
         }
         const token = bearer(req);

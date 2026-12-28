@@ -144,29 +144,33 @@ async function endOfReplay(w) {
 }
 
 // GET `p` and read it until the frame of the event at cursor `end` is complete. `reached` is false when the stream
-// ended first (`ended`), or nothing came by the deadline (`error`); a body that is not a stream is read whole.
+// ended first (`ended`), or nothing came by the deadline (`error`); a body that is not a stream is read whole. Either
+// body is read chunk by chunk, so a body that breaks part-way keeps in `text` what it had already sent, and `error`
+// says it broke: a refusal that leaked a marker before failing is still seen.
 async function readReplay(base, p, { headers = {}, end, deadlineMs = 10000 } = {}) {
     const ac = new AbortController();
     const deadline = setTimeout(() => ac.abort(), deadlineMs);
     const frame = `id: ${end}\ndata: `;
     const out = { status: null, headers: {}, text: '', stream: false, reached: false, ended: false, error: null };
+    const dec = new TextDecoder();
     try {
         const res = await fetch(base + p, { headers, signal: ac.signal });
         out.status = res.status;
         out.headers = Object.fromEntries(res.headers);
         out.stream = /text\/event-stream/.test(res.headers.get('content-type') || '');
-        if (!out.stream) out.text = await res.text();
-        else {
-            const dec = new TextDecoder();
-            for await (const chunk of res.body) {
+        try {
+            for await (const chunk of res.body || []) {
                 out.text += dec.decode(chunk, { stream: true });
+                if (!out.stream) continue;
                 const at = out.text.indexOf(frame);
                 if (at >= 0 && out.text.indexOf('\n\n', at) >= 0) { out.reached = true; break; }
             }
-            if (!out.reached) out.ended = true;
+        } finally {
+            out.text += dec.decode();
         }
+        if (out.stream && !out.reached) out.ended = true;
     } catch (err) {
-        out.error = ac.signal.aborted ? `no end of replay within ${deadlineMs} ms` : err.message;
+        out.error = ac.signal.aborted ? `no end of replay within ${deadlineMs} ms` : (err.cause && err.cause.message) || err.message || String(err);
     } finally {
         clearTimeout(deadline);
         ac.abort();

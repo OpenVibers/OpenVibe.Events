@@ -171,6 +171,43 @@ t('CORS: a ticket stream needs no credentials, from https://*.openvibe.* origins
     c.close();
 });
 
+t('a spent ticket stays spent across a restart: the jti is kept in the database, not in the process', async () => {
+    const testdb = await require('./db').testDb();
+    let first = null; let second = null;
+    try {
+        first = await boot({ db: testdb.db });
+        const once = realtimeTicket({ subjectId: alice });
+        const c = await sse(first.base, `/realtime/stream?topics=${TOPIC}&ticket=${once}`);
+        assert.strictEqual(c.status, 200, 'the ticket opens one stream');
+        c.close();
+        await first.stop(); first = null;                    // Events restarts on the same database
+        second = await boot({ db: testdb.db });
+        const r = await request(second.base, 'GET', `/realtime/stream?topics=${TOPIC}&ticket=${once}`);
+        assert.strictEqual(r.status, 401, `the restarted process refuses the spent ticket: ${r.status}`);
+        assert.strictEqual(r.body.code, 'ticket.used');
+        const fresh = await sse(second.base, `/realtime/stream?topics=${TOPIC}&ticket=${realtimeTicket({ subjectId: alice })}`);
+        assert.strictEqual(fresh.status, 200, 'a new ticket still opens a stream (positive control)');
+        fresh.close();
+    } finally {
+        if (first) await first.stop();
+        if (second) await second.stop();
+        await testdb.close();
+    }
+});
+
+t('a ticket whose spending cannot be recorded opens nothing (fail closed)', async () => {
+    const spend = h.store.spendTicket;
+    h.store.spendTicket = async () => { throw new Error('database down'); };
+    try {
+        const r = await request(h.base, 'GET', `/realtime/stream?topics=${TOPIC}&ticket=${realtimeTicket({ subjectId: alice })}`);
+        assert.strictEqual(r.status, 503, r.text);
+        assert.strictEqual(r.body.code, 'token.unavailable');
+        assert.ok(!r.text.includes('eyJ'), 'the ticket is not echoed');
+    } finally {
+        h.store.spendTicket = spend;
+    }
+});
+
 t('stop', async () => { for (const c of open) c.close(); await h.stop(); });
 
 t.run();

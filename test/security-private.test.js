@@ -84,13 +84,46 @@ t('realtime: visibility by viewer, replayed from the start, app events never str
         ['production app carrying events.event.read', appToken({ appId: ids.A2, projectId: ids.PA, env: 'production', cap: ['events.event.read', 'events.app.read'] })],
         ['sandbox app carrying events.event.read', appToken({ appId: ids.A, projectId: ids.PA, env: 'sandbox', cap: ['events.event.read'] })],
     ]) {
-        const r = await open({ authorization: `Bearer ${token}` });
-        if (r.status === null) bad.push(`${who}: no answer (${r.error})`);
-        if (r.stream && !r.reached) bad.push(`${who}: the replay was not read to its end (${r.error || 'the stream ended'})`);
-        const got = seenIn(r.text);
-        if (got.some((k) => k !== 'public')) bad.push(`${who}: ${r.status}, sees ${got.join(',')}`);
+        bad.push(...appStreamFaults(who, await open({ authorization: `Bearer ${token}` })));
     }
     assert.deepStrictEqual(bad, [], bad.join('\n'));
+});
+
+// An app token's attempt at the stream, judged: a refusal read whole, or a stream read to the end of its replay, with
+// nothing beyond public events in what came. A body that broke part-way is a fault, and what it sent first is judged.
+function appStreamFaults(who, r) {
+    const bad = [];
+    if (r.status === null) bad.push(`${who}: no answer (${r.error})`);
+    else if (r.error && !r.stream) bad.push(`${who}: ${r.status}, the body was not read whole (${r.error})`);
+    if (r.stream && !r.reached) bad.push(`${who}: the replay was not read to its end (${r.error || 'the stream ended'})`);
+    const got = seenIn(r.text);
+    if (got.some((k) => k !== 'public')) bad.push(`${who}: ${r.status}, sees ${got.join(',')}`);
+    return bad;
+}
+
+t('a refusal whose body breaks after a marker is a fault: the bytes sent are kept and the break is not passed over', async () => {
+    // A 403 that sends part of a body (carrying the internal marker) and then fails, as a dropped connection does.
+    const broken = () => new Response(new ReadableStream({
+        sent: false,
+        pull(c) {
+            if (!this.sent) { this.sent = true; c.enqueue(new TextEncoder().encode(`{"code":"capability.denied","leak":"${w.markers.internal}"`)); return; }
+            c.error(new TypeError('terminated'));
+        },
+    }), { status: 403, headers: { 'content-type': 'application/problem+json' } });
+    const real = globalThis.fetch;
+    globalThis.fetch = async () => broken();
+    let r;
+    try { r = await readReplay(w.base, '/realtime/stream?topics=live.*', { end: 'never' }); } finally { globalThis.fetch = real; }
+    assert.strictEqual(r.status, 403);
+    assert.ok(r.text.includes(w.markers.internal), `the bytes sent before the break are kept (got ${JSON.stringify(r.text)})`);
+    assert.ok(r.error, 'the break is reported');
+    const faults = appStreamFaults('broken refusal', r);
+    assert.ok(faults.some((f) => /not read whole/.test(f)), faults.join('\n'));
+    assert.ok(faults.some((f) => /sees internal/.test(f)), faults.join('\n'));
+    // A refusal read whole, with no marker, is no fault (positive control).
+    globalThis.fetch = async () => new Response('{"code":"capability.denied"}', { status: 403, headers: { 'content-type': 'application/problem+json' } });
+    try { r = await readReplay(w.base, '/realtime/stream?topics=live.*', { end: 'never' }); } finally { globalThis.fetch = real; }
+    assert.deepStrictEqual(appStreamFaults('clean refusal', r), []);
 });
 
 t('DLQ views and replay are the operator\'s, and replay never widens a subscription', async () => {

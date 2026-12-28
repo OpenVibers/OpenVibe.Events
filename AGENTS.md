@@ -18,7 +18,7 @@ PostgreSQL (`ov_events`), CommonJS, **no build step**.
 
 - Tables: `events`, `events_archive` (the replay tier), `subscriptions`, `deliveries`,
   `consumer_checkpoints`, `idempotency_receipts`, `app_revocations`, `app_usage`, `billing_readings`,
-  `billing_periods`, `telemetry_samples`; the realtime fan-out is in-process (one Events process).
+  `billing_periods`, `telemetry_samples`, `spent_tickets` (realtime ticket jtis until expiry); the realtime fan-out is in-process (one Events process).
 - The canonical event envelope (event_id, trace_id, type, version, source, actor, subject + revision,
   payload), visibility (`public|internal|subject`), priority classes `critical|important|low`, loop
   guards, backpressure, the DLQ and replay.
