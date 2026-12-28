@@ -24,8 +24,11 @@ const openapi = require('./openapi');
 const ovServe = require('openvibe-shared/serve');
 const pkg = require('../package.json');
 
-function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLookup, clock, log = console, valkey = null, policies = null, planner = null, carriers = null, indexnow = null, accountData = null, accountSend = null }) {
+function createApp({ config, store, auth, keys, worker, realtime, metrics, dnsLookup, clock, log = console, valkey = null, policies = null, planner = null, carriers = null, indexnow = null, accountData = null, accountSend = null, analyticsCollect = null }) {
     const app = express();
+    // Analytics P1: one bounded event per finished request (off without ANALYTICS_INGEST_URL). First, before the SSO
+    // router: a request /auth answers (/auth/navbar-token's 401 or 200, the sign-in redirects) never reaches a later mount.
+    if (analyticsCollect) app.use(analyticsCollect.middleware);
     app.use('/auth', require('./web-sso').webSso({ config, log }));
     app.disable('x-powered-by');
     app.set('trust proxy', 'loopback');
