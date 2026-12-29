@@ -266,6 +266,9 @@ function createAuth({ config, keys, store = null }) {
                 return { error: { status: 503, code: 'token.unavailable', detail: 'the ticket could not be checked; try again' } };
             }
             if (!fresh) return { error: { status: 401, code: 'ticket.used', detail: 'a ticket opens one stream; ask Network for a new one' } };
+            // Expiry again, after the database wait: cleanup drops a spent row once its ticket has expired, so a replay whose
+            // insert lands after exp finds no row and looks fresh. Only an insert that finished before exp proves first use.
+            if (r.claims.exp * 1000 <= Date.now()) return { error: { status: 401, code: 'ticket.expired', detail: 'the ticket expired; ask Network for a new one' } };
             return { kind: 'user', subjectId: r.claims.sub, sub: r.claims.sub, via: 'ticket' };
         }
         const token = bearer(req);
