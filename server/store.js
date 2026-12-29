@@ -165,6 +165,8 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
         revoke: db.prepare(`INSERT INTO app_revocations (consumer, scope, revoked_at) VALUES (?, ?, ?)
             ON CONFLICT(consumer, scope) DO UPDATE SET revoked_at = GREATEST(app_revocations.revoked_at, excluded.revoked_at)`),
         revokedAt: db.prepare('SELECT revoked_at FROM app_revocations WHERE consumer = ? AND scope = ?'),
+        dropSpentTickets: db.prepare('DELETE FROM spent_tickets WHERE expires_at <= ?'),
+        spendTicket: db.prepare('INSERT INTO spent_tickets (jti, expires_at) VALUES (?, ?) ON CONFLICT (jti) DO NOTHING'),
         insertDelivery: db.prepare(`INSERT INTO deliveries (event_id, subscription_id, seq, priority, attempt, status,
             next_attempt_at, ordering_key, carrier, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 'pending', ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`),
         insertPlacement: db.prepare(`INSERT INTO delivery_placements (carrier_class, ordering_key, carrier, result, decided_at)
@@ -412,6 +414,15 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
     async function revokedAt(consumer, scope) {
         const r = await q.revokedAt.get(consumer, scope);
         return r ? r.revoked_at : null;
+    }
+
+    /**
+     * Spends a realtime ticket: true the first time `jti` is seen while it is unexpired, false ever after (across restarts
+     * and processes: one row per jti, kept until `expiresAt`, ms). Expired rows go first; an expired ticket never gets here.
+     */
+    async function spendTicket(jti, expiresAt, now = Date.now()) {
+        await q.dropSpentTickets.run(now);
+        return (await q.spendTicket.run(jti, expiresAt)).changes === 1;
     }
 
     /** The stored row of an event, hot or replay (an unpacked replay row also carries its `epoch`); null when neither tier has it. */
@@ -1099,7 +1110,7 @@ function createStore(db, { clock = { now: () => Date.now() }, maxHops = 8, usage
     }
 
     return {
-        db, insertBatch, redact, getEvent, resolvePolicy, revokedAt, lastSeq, oldestSeq, epoch, bumpEpoch, firstSeqSince, scan,
+        db, insertBatch, redact, getEvent, resolvePolicy, revokedAt, spendTicket, lastSeq, oldestSeq, epoch, bumpEpoch, firstSeqSince, scan,
         createSubscription, getSubscription, listSubscriptions, listProjectSubscriptions, countSubscriptions, countProjectSubscriptions, setSubscriptionEnabled, rotateSubscriptionSecret,
         claimDeliveries, claimDelivery, recordAttempt, getDelivery, listDeliveries, requeue, resumeSubscription, deliveryCounts, deliveryCountSnapshot, failingServiceSubscriptions,
         getCheckpoint, setCheckpoint, prune, ping, usage, flushUsage,

@@ -22,7 +22,6 @@ const { start } = require('../server/index');
 const apps = require('../server/apps');
 const { createGuardedPost, isPublicAddress } = require('../server/egress');
 const { privateKey, publicKey, serviceToken, appToken, userToken, realtimeTicket, manualClock, request, envelope, subscriber } = require('./helpers');
-const crawler = require('./security-crawl');
 
 const S = (name) => `sentinel-not-a-secret-${name}`;
 const ALL = ['events.app.publish', 'events.app.read', 'events.app.subscribe'];
@@ -63,7 +62,6 @@ async function buildWorld({ env = {} } = {}) {
     const testdb = await require('./db').testDb();   // a database of its own (PGlite, or the containers under test:pg)
     const h = await start({ config, db: testdb.db, clock, log, appPost, dnsLookup });
     const base = `http://127.0.0.1:${h.server.address().port}`;
-    const routes = crawler.listRoutes(h.server);
 
     // ── Principals ───────────────────────────────────────────────────
     const FP = ['events.event.publish', 'events.event.read', 'events.subscription.manage'];
@@ -129,10 +127,55 @@ async function buildWorld({ env = {} } = {}) {
         appA: 'marker-app-a-sandbox', appA2: 'marker-app-a-production', appB: 'marker-app-b-sandbox',
     };
     return {
-        h, base, config, clock, routes, logged, secrets, subs, ev, markers, tok, shownOnce, call, fp, appSeen, dnsTable, dnsLookup,
+        h, base, config, clock, logged, secrets, subs, ev, markers, tok, shownOnce, call, fp, appSeen, dnsTable, dnsLookup,
         ids: { PA, PB, A, A2, B, x, y, keyA, keyB }, privateKey, realtimeTicket,
         stop: async () => { await fp.close(); await new Promise((r) => receiver.close(r)); await h.close(); await testdb.close(); },
     };
 }
 
-module.exports = { buildWorld, S, ALL };
+// A realtime stream is read to the end of its replay, never to a time limit: a replay that comes late, or fails and
+// closes the stream, must not pass as read. endOfReplay publishes one public live event after every other (every
+// viewer of live.* may see it); the replay sends rows in seq order, so a stream replayed from before that event has
+// been read whole once its frame has arrived.
+async function endOfReplay(w) {
+    const r = await w.call(w.tok.live, 'POST', '/api/v1/events', envelope('live', { visibility: 'public', payload: { title: 'end-of-replay' } }));
+    if (r.status !== 201 || !r.body.cursor) throw new Error(`end of replay: ${r.status} ${r.text.slice(0, 300)}`);
+    return r.body.cursor;
+}
+
+// GET `p` and read it until the frame of the event at cursor `end` is complete. `reached` is false when the stream
+// ended first (`ended`), or nothing came by the deadline (`error`); a body that is not a stream is read whole. Either
+// body is read chunk by chunk, so a body that breaks part-way keeps in `text` what it had already sent, and `error`
+// says it broke: a refusal that leaked a marker before failing is still seen.
+async function readReplay(base, p, { headers = {}, end, deadlineMs = 10000 } = {}) {
+    const ac = new AbortController();
+    const deadline = setTimeout(() => ac.abort(), deadlineMs);
+    const frame = `id: ${end}\ndata: `;
+    const out = { status: null, headers: {}, text: '', stream: false, reached: false, ended: false, error: null };
+    const dec = new TextDecoder();
+    try {
+        const res = await fetch(base + p, { headers, signal: ac.signal });
+        out.status = res.status;
+        out.headers = Object.fromEntries(res.headers);
+        out.stream = /text\/event-stream/.test(res.headers.get('content-type') || '');
+        try {
+            for await (const chunk of res.body || []) {
+                out.text += dec.decode(chunk, { stream: true });
+                if (!out.stream) continue;
+                const at = out.text.indexOf(frame);
+                if (at >= 0 && out.text.indexOf('\n\n', at) >= 0) { out.reached = true; break; }
+            }
+        } finally {
+            out.text += dec.decode();
+        }
+        if (out.stream && !out.reached) out.ended = true;
+    } catch (err) {
+        out.error = ac.signal.aborted ? `no end of replay within ${deadlineMs} ms` : (err.cause && err.cause.message) || err.message || String(err);
+    } finally {
+        clearTimeout(deadline);
+        ac.abort();
+    }
+    return out;
+}
+
+module.exports = { buildWorld, endOfReplay, readReplay, S, ALL };

@@ -171,6 +171,75 @@ t('CORS: a ticket stream needs no credentials, from https://*.openvibe.* origins
     c.close();
 });
 
+t('a spent ticket stays spent across a restart: the jti is kept in the database, not in the process', async () => {
+    const testdb = await require('./db').testDb();
+    let first = null; let second = null;
+    try {
+        first = await boot({ db: testdb.db });
+        const once = realtimeTicket({ subjectId: alice });
+        const c = await sse(first.base, `/realtime/stream?topics=${TOPIC}&ticket=${once}`);
+        assert.strictEqual(c.status, 200, 'the ticket opens one stream');
+        c.close();
+        await first.stop(); first = null;                    // Events restarts on the same database
+        second = await boot({ db: testdb.db });
+        const r = await request(second.base, 'GET', `/realtime/stream?topics=${TOPIC}&ticket=${once}`);
+        assert.strictEqual(r.status, 401, `the restarted process refuses the spent ticket: ${r.status}`);
+        assert.strictEqual(r.body.code, 'ticket.used');
+        const fresh = await sse(second.base, `/realtime/stream?topics=${TOPIC}&ticket=${realtimeTicket({ subjectId: alice })}`);
+        assert.strictEqual(fresh.status, 200, 'a new ticket still opens a stream (positive control)');
+        fresh.close();
+    } finally {
+        if (first) await first.stop();
+        if (second) await second.stop();
+        await testdb.close();
+    }
+});
+
+t('a replay whose spend waits past expiry, while cleanup drops the first spend, opens nothing', async () => {
+    const once = realtimeTicket({ subjectId: alice });
+    const first = await stream(`topics=${TOPIC}&ticket=${once}`);
+    assert.strictEqual(first.status, 200, 'the ticket opens its one stream');
+    first.close();
+    const expMs = JSON.parse(Buffer.from(once.split('.')[1], 'base64url').toString('utf8')).exp * 1000;
+    const spend = h.store.spendTicket;
+    const realNow = Date.now;
+    let raced = null;
+    // The replay passes the expiry check, then its database call returns only after the ticket expired. Meanwhile
+    // another request's cleanup (its clock past exp) deletes the first spend's row, so the replay's insert succeeds.
+    h.store.spendTicket = async (jti, expiresAt, now) => {
+        Date.now = () => expMs + 1000;
+        await spend(`rtk_${crypto.randomBytes(12).toString('hex')}`, expMs + 60000, expMs + 1);
+        raced = await spend(jti, expiresAt, now);
+        return raced;
+    };
+    let c;
+    try {
+        c = await stream(`topics=${TOPIC}&ticket=${once}`);
+    } finally {
+        Date.now = realNow;
+        h.store.spendTicket = spend;
+    }
+    assert.strictEqual(raced, true, 'the interleaving happened: the spent row was gone and the insert landed again');
+    assert.strictEqual(c.status, 401, 'an insert that lands after exp is no proof of first use');
+    await c.waitFor(x => x.body.includes('"code"'));
+    assert.strictEqual(JSON.parse(c.body).code, 'ticket.expired');
+    assert.ok(!c.body.includes('eyJ'), 'the ticket is not echoed');
+    c.close();
+});
+
+t('a ticket whose spending cannot be recorded opens nothing (fail closed)', async () => {
+    const spend = h.store.spendTicket;
+    h.store.spendTicket = async () => { throw new Error('database down'); };
+    try {
+        const r = await request(h.base, 'GET', `/realtime/stream?topics=${TOPIC}&ticket=${realtimeTicket({ subjectId: alice })}`);
+        assert.strictEqual(r.status, 503, r.text);
+        assert.strictEqual(r.body.code, 'token.unavailable');
+        assert.ok(!r.text.includes('eyJ'), 'the ticket is not echoed');
+    } finally {
+        h.store.spendTicket = spend;
+    }
+});
+
 t('stop', async () => { for (const c of open) c.close(); await h.stop(); });
 
 t.run();
