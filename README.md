@@ -478,5 +478,5 @@ Part of the [OpenVibe network](https://openvibe.network). Built in the open by [
 <!-- versions:start -->
 - openvibe-contracts: v0.523.0
 - openvibe-sdk: v0.266.0
-- openvibe-shared: v4.598.0
+- openvibe-shared: v4.599.0
 <!-- versions:end -->
