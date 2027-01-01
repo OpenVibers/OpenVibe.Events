@@ -149,19 +149,22 @@ function olderMarkerSubject(r) {
  * `r` (a hot row, or an unpacked replay row) as the tombstone erasing `subject` leaves it. A row not yet redacted
  * becomes a tombstone now, marked `account-deletion`; a row already redacted keeps its redaction (when, by which
  * event) with any older erasure marker stripped of its person. Either way a subject that is the person becomes the
- * producer, as the actor does, so no recognized tombstone retains them.
+ * producer, as the actor does, so no recognized tombstone retains them. So does a subject that is the person the
+ * stripped older marker names, whoever `subject` is: once the marker is bare, redaction.outboundSubject no longer
+ * knows to scrub that subject, and it would be sent in every read, replay and delivery.
  */
 function erasedRow(r, subject, now) {
-    const scrubbed = subjectIs(r, subject) ? { ...r, subject_type: 'service', subject_id: r.source } : r;
-    let cols;
-    if (r.redacted_at == null) {
-        cols = redaction.tombstone(scrubbed, { by: redaction.ERASURE_MARKER, at: now });
-    } else {
+    let by = null;
+    if (r.redacted_at != null) {
         let stored = null;
         try { stored = JSON.parse(r.payload); } catch { stored = null; }
-        const by = r.redacted_by != null ? r.redacted_by : (stored && stored.redacted_by);
-        cols = redaction.tombstone(scrubbed, { by: redaction.publicRedactedBy(by == null ? redaction.ERASURE_MARKER : by), at: Number(r.redacted_at) });
+        by = r.redacted_by != null ? r.redacted_by : (stored && stored.redacted_by);
     }
+    const older = typeof by === 'string' && by.startsWith(redaction.OLD_ERASURE_PREFIX) ? by.slice(redaction.OLD_ERASURE_PREFIX.length) : null;
+    const scrubbed = subjectIs(r, subject) || (older && subjectIs(r, older)) ? { ...r, subject_type: 'service', subject_id: r.source } : r;
+    const cols = r.redacted_at == null
+        ? redaction.tombstone(scrubbed, { by: redaction.ERASURE_MARKER, at: now })
+        : redaction.tombstone(scrubbed, { by: redaction.publicRedactedBy(by == null ? redaction.ERASURE_MARKER : by), at: Number(r.redacted_at) });
     return { ...scrubbed, ...cols };
 }
 
